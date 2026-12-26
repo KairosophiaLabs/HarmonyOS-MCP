@@ -1,14 +1,14 @@
 # HarmonyOS-MCP
 
-[English](README.md) · [v0.2.2 发行说明](RELEASE_NOTES.zh-CN.md) · [更新日志](CHANGELOG.zh-CN.md)
+[English](README.md) · [v0.2.3 发行说明](RELEASE_NOTES.zh-CN.md) · [更新日志](CHANGELOG.zh-CN.md)
+
+HarmonyOS-MCP 面向 **HarmonyOS 7.0 鸿蒙电脑（2in1）** 应用开发与桌面自动化测试。AI 助手通过 Windows x64 上的本地服务调用 DevEco Studio，完成构建、部署、多窗口操作、画面采集、日志分析和测试。
 
 [![在鸿蒙模拟器中自动操作 Kairos 窗口和鼠标](Docs/Demo/kairos-demo.gif)](Docs/Demo/kairos-demo.mp4)
 
 [观看 35 秒 4K 视频](Docs/Demo/kairos-demo.mp4) · [演示指南与采集说明](Docs/Demo/README.md)
 
 演示中，8 个 MCP 工具依次定位 Kairos 窗口、点击统计页、切换到 14 天图表、拖动窗口并回放采集的画面。拖动时，左侧曲线显示 `window_trace` 返回的实际坐标。
-
-一个本地 MCP 服务，让 AI 助手在 Windows 上开发和测试 HarmonyOS NEXT 应用：创建和构建工程、运行模拟器、安装和操作应用、读取日志、运行测试、查询官方文档、检查多语言翻译。
 
 它是一个不依赖其他组件的原生程序，通过标准输入输出使用 MCP 协议，并调用本机 DevEco Studio 自带的工具。
 
@@ -985,10 +985,28 @@ mcpServers:
 | `emulatorInstancePath` | `HARMONY_MCP_INSTANCE_PATH` | 模拟器所在目录。默认使用 DevEco Studio 的设置。 |
 | `allowSystemDrive` | | 设为 `true` 才允许把文件、缓存、镜像和模拟器写到系统盘。默认 `false`。 |
 | `allowDeviceShell` | | 设为 `true` 才能使用 `device_shell`。默认 `false`。 |
+| `reservedDevice` | | 可选。按 `device_list` 中的完整序列号预约设备。服务退出后自动释放。 |
+| `allowedEmulators` | | 可选。只允许 1～32 个名称完全匹配且能校验身份的本地模拟器。 |
+
+### 多客户端并行测试
+
+每个客户端单独启动一个标准输入输出进程。为各自的 `projectRoots`、`cacheRoot`、`emulatorInstancePath` 和截图目录选择独立位置。可以共用已有的 `emulatorImageRoot`。例如，可在配置文件中按需加入以下两项，把示例名称和端口换成自己的实例。
+
+```json
+{"reservedDevice":"127.0.0.1:15555","allowedEmulators":["TestPC"]}
+```
+
+`reservedDevice` 会作为默认设备，显式选择其他序列号会失败。已被占用时，新服务启动会返回退出码 2。启动本地模拟器时请使用 10000～16555 端口。`allowedEmulators` 会核验本地监听进程、DevEco 模拟器程序和配置的实例目录。未设置这两项时，多个设备在线仍需显式选择。
+
+同一服务中的采集和鼠标拖拽可以并行。独立服务在采集、按住鼠标、启动的设备仍由该会话持有等情况下无法抢占设备。用 `job_status` 的 `action="list"` 查看本进程的 `sessionId`、任务和登记的 `resources`。会话关闭释放预约，不会自动删除模拟器、转发规则或用户文件。退出前应显式移除不用的转发规则。保护范围限于同一 Windows 登录会话内遵守该协议的新版服务。旧版、直接调用 HDC 及共用一个服务进程的客户端不具备这种隔离。
+
+任务编号只在原服务进程内有效。使用 `sessionId` 和 `jobId` 一起索引任务，查询和取消请求必须发往原服务。`job_status` 的 `list` 会复核已启动设备。原实例明确停止且端口空闲时才回收失效启动预约。启动尚未绑定监听进程时保留 30 秒保护期。显式配置的预约保持到进程退出。
+
+若 `device_forward` 返回 `ruleStillPresent` 或 `ruleStateUnknown`，先在原会话列出规则，核对设备、方向和端点后再决定是否移除。状态无法确认时不自动删除。
 
 ## 工具
 
-0.2.2 源码提供 47 个工具。用 `tools/list` 可以核对当前运行的服务实际提供哪些工具。
+0.2.3 源码提供 47 个工具。用 `tools/list` 可以核对当前运行的服务实际提供哪些工具。
 
 | 类别 | 工具 |
 |---|---|
@@ -1051,6 +1069,20 @@ mcpServers:
 
 并发拖拽可先试 `durationMs=2400`、`intervalMs=16`、`waitSeconds=0`，再在同一会话发起拖拽并用 `job_status` 查询。采样间隔是最短请求间隔。用 `1000 × count / elapsedMs` 估算包含写盘的任务平均采样率。静止画面可能相同，采样率和应用实际刷新率可以不同。
 
+多语言截图在原始区域设置可读时按该设置核验 `originalLanguage` 和 `languageRestored`。新建模拟器的 `device_info.language` 与 `device_info.locale` 初值可能不同，切换语言后系统可能将两者同步。使用前请先确认原始区域设置。
+
+新建电脑模拟器首次安装应用时，添加桌面快捷方式的系统弹窗可能遮挡仍有焦点的应用。可用不带应用筛选的 `ui_tree` 核实，处理弹窗后重试受影响的用例。
+
+### 采样诊断
+
+本地回环设备在 `durationMs >= 600`、`intervalMs <= 50` 时使用分批窗口查询。`timestampSource=hostPipeArrival` 表示宿主机收到该次查询起始标记的时间，`queryBatches` 表示批次数。管道合并到达的数据不会补成虚构样本。单次查询使用 `hostQueryStart`。两种时间戳都可能受主机调度影响。
+
+查看结果中的 `statistics`。`averageRate` 按完成样本数和任务耗时计算。`actualIntervalMs`、`p50IntervalMs`、`p95IntervalMs`、`p99IntervalMs` 和 `maxIntervalMs` 统计相邻样本的起始间隔，少于两个样本时省略。`manifest.json` 还提供每帧采集、写盘、哈希和等待写盘的耗时。异步阶段会重叠。`backendStats` 记录各后端帧数。`hashesComplete=true` 时，`uniqueFrames`、`duplicateFrames` 和 `effectiveRate` 根据完整文件的 SHA-256 统计，同一画面再次出现也可能计为重复。文件内容不同不能直接证明屏幕内容变化。
+
+批量查询的 `queryMs` 是主机收到两个边界标记的时间差，合并读取时可为零。`longIntervals` 统计同时超过 100 ms 和两倍请求间隔的相邻间隔。遇到长间隔时不要推断期间的运动细节。`writerCapacity` 和兼容字段 `queueDepth` 表示后台写入容量，BMP 为 1、设备 JPEG 为 0，不代表实时积压。若 `manifestPublished=false` 且 `reason=manifestFailed`，请保留已写入文件并检查输出目录。`samplingReason` 记录写清单前的结束原因。
+
+候选版验证覆盖 47 个工具发现和 46 项常规正向回归。`emulator_image_install` 仅检查未确认时拒绝执行，复用本地镜像，未重新下载安装。8 小时稳定性测试延期。早期候选版在特定高负载测试中记录过 987 ms 的窗口采样间隔和 648 ms 的采帧间隔。固定频率和硬实时性没有保证。
+
 ## 示例
 
 `Examples\HelloHarmony` 是一个带测试和三种语言的小应用。把它复制到你的工程目录，然后可以这样对助手说：
@@ -1103,5 +1135,9 @@ cpack --config build/release/CPackConfig.cmake
 Copyright (c) 2026 KyleCyaN and xinhe2007
 
 HarmonyOS-MCP 采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限第 3 版，`GPL-3.0-only`）。
+
+随包示例与本项目一起按 GPL-3.0-only 提供。示例开发测试依赖 `@ohos/hypium` 1.0.21 和 `@ohos/hamock` 1.0.0 均声明 Apache-2.0，由 ohpm 单独获取，发行包不含依赖实现。DevEco Studio、HarmonyOS SDK、HDC、系统镜像及 Windows 组件由使用者自行提供，遵循各自条款。Windows x64 程序静态链接 MSVC 运行库。
+
+历史快照已由版权持有人授权按 GPL-3.0-only 重新声明。早期下载包可能保留原 MIT 文本，已取得的授权不受影响。
 
 本项目是独立的社区项目，与华为没有关联，也未获得华为认可。HarmonyOS 和 DevEco Studio 是华为的商标。

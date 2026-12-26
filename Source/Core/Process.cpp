@@ -199,6 +199,7 @@ struct ReaderContext {
     String* target = nullptr;
     size_t limit = 0;
     bool* truncated = nullptr;
+    Array<OutputMark>* marks = nullptr;
     volatile long stopRequested = 0;
 };
 
@@ -228,6 +229,9 @@ void ReaderThreadFunction(void* rawContext) {
                 available = receivedCount;
             }
             context->target->Append(buffer, available);
+            if (context->marks && context->marks->Count() < 16384) {
+                context->marks->Push(OutputMark{current + available, SampleClockMs()});
+            }
         }
         if (current + receivedCount > context->limit) {
             *context->truncated = true;
@@ -237,6 +241,13 @@ void ReaderThreadFunction(void* rawContext) {
 }
 
 }  // namespace
+
+int64_t SampleClockMs() {
+    LARGE_INTEGER tick = {}, frequency = {};
+    QueryPerformanceCounter(&tick);
+    QueryPerformanceFrequency(&frequency);
+    return (tick.QuadPart / frequency.QuadPart) * 1000 + (tick.QuadPart % frequency.QuadPart) * 1000 / frequency.QuadPart;
+}
 
 String BuildCommandLine(const String& program, const Array<String>& arguments) {
     String commandLine;
@@ -491,6 +502,7 @@ ProcessResult RunProcess(const ProcessRequest& request) {
     ReaderContext outputContext;
     outputContext.pipe = outputRead.Get();
     outputContext.target = &result.output;
+    outputContext.marks = request.outputMarks;
     outputContext.limit = request.maximumOutputBytes;
     outputContext.truncated = &outputTruncated;
     ReaderContext errorContext;

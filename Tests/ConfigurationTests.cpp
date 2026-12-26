@@ -95,6 +95,40 @@ bool MakeConfigurationLink(const String& path, const String& target) {
 
 }  // namespace
 
+TEST_CASE(ConfigurationAllowedEmulatorsRequiresAnExplicitList) {
+    FakeEnvironment environment;
+    Configuration configuration;
+    String problem;
+    const String valid = WriteScratchFile("AllowNames.json", R"({"allowedEmulators":["PC1","PC2"]})");
+    REQUIRE(LoadConfiguration(valid, environment, configuration, problem));
+    CHECK(configuration.AllowsEmulator("PC1"));
+    CHECK(configuration.AllowsEmulator("PC2"));
+    CHECK(!configuration.AllowsEmulator("pc1"));
+    CHECK(!configuration.AllowsEmulator("Other"));
+    CHECK(!configuration.AllowsTarget("usbDevice"));
+    const char* invalid[] = {"null", "[]", "[null]", "[1]", R"([""])", R"(["../escape"])", R"(["-flag"])"};
+    for (const char* entry : invalid) {
+        const String text = String("{\"allowedEmulators\":") + entry + "}";
+        const String file = WriteScratchFile("AllowedInvalid.json", text.Data());
+        CHECK(!LoadConfiguration(file, environment, configuration, problem));
+    }
+}
+
+TEST_CASE(ConfigurationReservedDeviceIsOptionalAndValidated) {
+    FakeEnvironment environment;
+    Configuration configuration;
+    String problem;
+    const String valid = WriteScratchFile("DeviceReservation.json", R"({"reservedDevice":"127.0.0.1:5555"})");
+    REQUIRE(LoadConfiguration(valid, environment, configuration, problem));
+    CHECK_TEXT(configuration.reservedDevice.Data(), "127.0.0.1:5555");
+    const char* invalid[] = {"false", "null", "\"\"", "\"-option\"", "\"device with space\""};
+    for (const char* entry : invalid) {
+        const String text = String("{\"reservedDevice\":") + entry + "}";
+        const String file = WriteScratchFile("DeviceReservationInvalid.json", text.Data());
+        CHECK(!LoadConfiguration(file, environment, configuration, problem));
+    }
+}
+
 TEST_CASE(ConfigurationFromFile) {
     const String path = WriteScratchFile(
         "ConfigurationFromFile.json",

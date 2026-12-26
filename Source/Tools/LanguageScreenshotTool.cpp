@@ -558,7 +558,7 @@ public:
             return ToolResult::Failure(String("The configuration is not available."));
         }
         const String emulatorName = arguments.GetText(String("emulator"));
-        if (!IsValidEmulatorName(emulatorName)) {
+        if (!IsValidEmulatorName(emulatorName) || !context.configuration->AllowsEmulator(emulatorName)) {
             return ToolResult::Failure(String("The name of the emulator is not valid: ") + emulatorName);
         }
         const String app = arguments.GetText(String("app"));

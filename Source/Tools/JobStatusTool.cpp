@@ -1,6 +1,8 @@
 #include "Tools/JobStatusTool.h"
 
 #include "App/JobManager.h"
+#include "App/Configuration.h"
+#include "App/SessionResources.h"
 #include "Core/Json.h"
 #include "Tools/ToolSupport.h"
 
@@ -54,6 +56,10 @@ public:
             }
             JsonValue object = JsonValue::NewObject();
             object.Set(String("jobs"), Move(jobs));
+            if (context.configuration && context.configuration->session) {
+                context.configuration->session->RefreshStarted(*context.configuration, context.cancellation);
+                context.configuration->session->Describe(object);
+            }
             return ToolResult::SuccessWithData(object);
         }
         if (action != String("get") && action != String("cancel")) {

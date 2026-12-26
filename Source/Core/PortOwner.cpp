@@ -32,21 +32,25 @@ void ResizeBuffer(Array<uint64_t>& buffer, ULONG byteCount) {
     memset(buffer.Data(), 0, buffer.Count() * sizeof(uint64_t));
 }
 
-DWORD FindListeningProcess(uint16_t port) {
-    ULONG size = 65536;
+DWORD FindListeningProcess(uint16_t port, bool* empty = nullptr) {
+    // Most listener tables fit on the stack. The API initializes all
+    // returned rows and still retries if the table grows between calls.
+    uint64_t scratch[2048];
+    ULONG size = sizeof(scratch);
     Array<uint64_t> buffer;
-    ResizeBuffer(buffer, size);
-    DWORD tableResult = GetExtendedTcpTable(buffer.Data(), &size, FALSE, AF_INET,
+    void* data = scratch;
+    DWORD tableResult = GetExtendedTcpTable(data, &size, FALSE, AF_INET,
         TCP_TABLE_OWNER_PID_LISTENER, 0);
     for (int attempt = 0; tableResult == ERROR_INSUFFICIENT_BUFFER && attempt < maximumTableRetries; ++attempt) {
         ResizeBuffer(buffer, size);
-        tableResult = GetExtendedTcpTable(buffer.Data(), &size, FALSE, AF_INET,
+        data = buffer.Data();
+        tableResult = GetExtendedTcpTable(data, &size, FALSE, AF_INET,
             TCP_TABLE_OWNER_PID_LISTENER, 0);
     }
     if (tableResult != NO_ERROR) {
         return 0;
     }
-    const MIB_TCPTABLE_OWNER_PID* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buffer.Data());
+    const MIB_TCPTABLE_OWNER_PID* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(data);
     if (table == nullptr) {
         return 0;
     }
@@ -63,6 +67,9 @@ DWORD FindListeningProcess(uint16_t port) {
             return 0;
         }
         selected = row.dwOwningPid;
+    }
+    if (empty) {
+        *empty = selected == 0;
     }
     return selected;
 }
@@ -131,6 +138,12 @@ String ReadCommandLine(DWORD processId, String& executable, uint64_t& created) {
 }
 
 }  // namespace
+
+bool LoopbackPortUnused(uint16_t port) {
+    bool empty = false;
+    FindListeningProcess(port, &empty);
+    return empty;
+}
 
 uint32_t LoopbackListenerPid(uint16_t port) {
     return FindListeningProcess(port);
@@ -203,6 +216,23 @@ bool LocalDeviceIdentity::Verify(String& problem) const {
     if (!port) {
         return true;
     }
+    // Recheck both listener ownership and the process creation time without
+    // fetching and parsing the same command line twice per captured frame.
+    if (findOwner == FindPortOwner) {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+        if (process) {
+            FILETIME birth, exitTime, kernel, user;
+            const bool same = GetProcessTimes(process, &birth, &exitTime, &kernel, &user) &&
+                ((static_cast<uint64_t>(birth.dwHighDateTime) << 32) | birth.dwLowDateTime) == created &&
+                FindListeningProcess(port) == pid && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+            CloseHandle(process);
+            if (same) {
+                return true;
+            }
+        }
+        problem = "The local device listener changed. Select the device again.";
+        return false;
+    }
     const PortOwner owner = findOwner(port);
     if (!owner.found || owner.processId != pid || owner.created != created) {
         problem = "The local device listener changed. Select the device again.";
@@ -213,7 +243,7 @@ bool LocalDeviceIdentity::Verify(String& problem) const {
 
 // True when the program that listens on the port of the device is the emulator with this name.
 bool IsDeviceOfEmulator(PortOwnerFunction findOwner, const String& serial, const String& emulatorName,
-                        const String& executable, const String& instanceRoot, int64_t* observedPid) {
+                        const String& executable, const String& instanceRoot, int64_t* observedPid, LocalDeviceIdentity* verified) {
     const String prefix("127.0.0.1:");
     int64_t port = 0;
     if (!serial.StartsWith(prefix) || !serial.Substring(prefix.Length()).ParseInteger(port) || port < 1 || port > 65535 ||
@@ -263,6 +293,17 @@ bool IsDeviceOfEmulator(PortOwnerFunction findOwner, const String& serial, const
     }
     if (!started || (!instanceRoot.IsEmpty() && !hasRoot)) {
         return false;
+    }
+    // Preserve the identity of the exact snapshot whose instance arguments passed policy.
+    if (verified) {
+        if (!owner.created && findOwner == FindPortOwner) {
+            return false;
+        }
+        verified->port = static_cast<uint16_t>(port);
+        verified->findOwner = findOwner;
+        verified->pid = owner.processId;
+        verified->created = owner.created;
+        verified->captured = true;
     }
     if (observedPid != nullptr) {
         *observedPid = owner.processId;

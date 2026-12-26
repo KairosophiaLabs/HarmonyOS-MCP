@@ -2,6 +2,7 @@
 
 #include "App/Configuration.h"
 #include "Core/Array.h"
+#include "Core/Process.h"
 #include "Core/String.h"
 #include "Core/Thread.h"
 
@@ -12,6 +13,7 @@ struct HdcOutcome {
     String output;                      // stdout without terminal line ending changes
     String problem;                     // text for the user, empty on success
     bool timedOut = false;              // transport timeout, independent of command output
+    bool reserved = false;
     bool started = false;               // the hdc command ran, even if later cancelled or timed out
     int64_t shellExitCode = -1;         // ShellWithStatus only. -1 when the shell did not emit our marker.
 };
@@ -36,6 +38,8 @@ public:
     HdcClient(const Configuration& usedConfiguration, const Event* cancellationEvent, const LocalDeviceIdentity* target = nullptr) noexcept;   // both must outlive the client
     HdcOutcome Run(const Array<String>& arguments, uint32_t timeoutMilliseconds) const;
     HdcOutcome RunOn(const String& serial, const Array<String>& arguments, uint32_t timeoutMilliseconds) const;
+    HdcOutcome TimedShell(const String& serial, const String& command, uint32_t timeoutMilliseconds,
+                          Array<OutputMark>& marks) const;
     HdcOutcome Shell(const String& serial, const String& command, uint32_t timeoutMilliseconds) const;
     HdcOutcome ShellWithStatus(const String& serial, const String& command, uint32_t timeoutMilliseconds) const;
     // Both work with every local path. The device path must have ASCII characters only. False without "FileTransfer finish".
@@ -44,15 +48,16 @@ public:
     HdcOutcome ReceivePath(const String& serial, const String& devicePath, const String& localPath, uint32_t timeoutMilliseconds,
                            bool overwrite = false) const;
     bool ListDevices(Array<DeviceEntry>& devices, String& problem, uint32_t timeoutMilliseconds = 15000) const;
-    // requested may be empty: then exactly one connected device must exist.
-    bool SelectDevice(const String& requested, String& serial, String& problem, uint32_t timeoutMilliseconds = 15000) const;
+    // An implicit selection requires exactly one eligible device. Pin any allowlisted listener.
+    bool SelectDevice(const String& requested, String& serial, String& problem, uint32_t timeoutMilliseconds = 15000,
+                      LocalDeviceIdentity* verified = nullptr) const;
     bool SelectBoundDevice(const String& requested, String& serial, String& problem, uint32_t timeoutMilliseconds = 15000);
     bool VerifyTarget(String& problem) const { return !bound || identity.Verify(problem); }
     const Event* Cancellation() const noexcept;                    // nullptr when the client cannot be cancelled
     HdcClient ForCleanup() const noexcept;                           // independent of request cancellation, use with a short timeout
 private:
     HdcOutcome RunIn(const String& workingDirectory, const Array<String>& arguments, uint32_t timeoutMilliseconds,
-                     const String& exitMarker = String()) const;
+                     const String& exitMarker = String(), Array<OutputMark>* marks = nullptr) const;
     const Configuration& configuration;
     const Event* cancellation;
     LocalDeviceIdentity identity;

@@ -12,6 +12,14 @@ struct EnvironmentEntry {
     String value;
 };
 
+// Arrival times on the host. The caller reads the marks only after RunProcess joins the pipe readers.
+struct OutputMark {
+    size_t end;
+    int64_t tick;
+};
+
+int64_t SampleClockMs();
+
 struct ProcessRequest {
     String program;                               // absolute path of an .exe
     Array<String> arguments;                      // without the program itself
@@ -23,6 +31,7 @@ struct ProcessRequest {
     // Explicit local IPC handles. The caller owns these through RunProcess.
     // Only the managed child gets them, never a detached process.
     Array<void*> inheritedHandles;
+    Array<OutputMark>* outputMarks = nullptr;
     bool keepChildrenAlive = false;               // true: grandchildren survive after the program ends (hdc server)
 };
 

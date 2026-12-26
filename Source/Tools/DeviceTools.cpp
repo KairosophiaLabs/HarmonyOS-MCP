@@ -193,7 +193,7 @@ public:
         JsonValue devices = JsonValue::NewArray();
         for (size_t i = 0; i < entries.Count(); ++i) {
             const DeviceEntry& entry = entries[i];
-            if (entry.transport == String("UART")) {
+            if (entry.transport == String("UART") || !context.configuration->AllowsTarget(entry.serial)) {
                 continue;
             }
             JsonValue object = JsonValue::NewObject();
@@ -250,6 +250,12 @@ public:
         const String address = arguments.GetText(String("address"));
         if (!IsValidSerial(address) || !address.Contains(String(":")) || address.Length() > maximumShellArgumentBytes) {
             return ToolResult::Failure(String("The address must have the form IP:PORT."));
+        }
+        if (!context.configuration->reservedDevice.IsEmpty() && context.configuration->reservedDevice != address) {
+            return ToolResult::Failure("The address differs from reservedDevice.");
+        }
+        if (!context.configuration->AllowsTarget(address)) {
+            return ToolResult::Failure("The device is outside allowedEmulators.");
         }
         SystemLock connection(DeviceLockName(address));
         if (connection.Lock(0, context.cancellation) != LockOutcome::Locked) {

@@ -198,6 +198,36 @@ TEST_CASE(UiWindowParse) {
     CHECK(!windows[1].name.IsEmpty());
 }
 
+TEST_CASE(UiWindowBatchKeepsOnlyCompleteSamplesAndHostTimes) {
+    const String query = String("boundary\r\n") + windowList + "\nTotal window num: 3\nharmonyMcpProcesses\n" +
+        processList + "\nharmonyMcpWindowsDone\n";
+    const String output = query + query;
+    Array<OutputMark> marks;
+    marks.Push({4, 95});
+    marks.Push({16, 100});
+    marks.Push({query.Length(), 116});
+    marks.Push({output.Length(), 131});
+    Array<WindowRead> reads;
+    String problem;
+    REQUIRE(ParseWindowBatch(output, "boundary", marks, 2, false, reads, problem));
+    REQUIRE(reads.Count() == 2);
+    CHECK_INTEGER(reads[0].tick, 100);
+    CHECK_INTEGER(reads[0].queryMs, 16);
+    CHECK_INTEGER(reads[1].tick, 131);
+    CHECK_INTEGER(reads[1].queryMs, 0);
+    REQUIRE(reads[1].windows.Count() == 3);
+    CHECK_TEXT(reads[1].windows[1].bundleName.Data(), "com.example.demo");
+    const String partial = query + "boundary\npartial";
+    CHECK(!ParseWindowBatch(partial, "boundary", marks, 2, false, reads, problem));
+    CHECK(ParseWindowBatch(partial, "boundary", marks, 2, true, reads, problem));
+    CHECK_INTEGER(reads.Count(), 1);
+    CHECK(!ParseWindowBatch(output, "boundary", marks, 1, true, reads, problem));
+    CHECK(!ParseWindowBatch(query + "boundary\nboundary\n", "boundary", marks, 2, true, reads, problem));
+    CHECK(!ParseWindowBatch("boundary\nharmonyMcpWindowsDone\n", "boundary", marks, 1, true, reads, problem));
+    marks.Clear();
+    CHECK(!ParseWindowBatch(output, "boundary", marks, 2, false, reads, problem));
+}
+
 TEST_CASE(UiWindowStrictParsing) {
     const String table = String("----[ability]----\n----ScreenGroup 0----\n") + windowList +
         "\nAll Focus window:\nDisplayId: 0 WindowId: 64\nSingleHand: X[0] Y[0] scale[1]\n"

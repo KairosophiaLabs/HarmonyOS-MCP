@@ -93,12 +93,10 @@ HANDLE InheritedHandle(const String& value) {
 
 }  // namespace
 
-bool FrameWait::WaitForResponse(void* window) {
-    // A busy emulator may not dispatch WM_NULL for several hundred ms. Do
-    // not introduce a second, shorter failure threshold inside the child.
+bool FrameWait::WaitForResponse(void* window, uint32_t milliseconds) {
     DWORD_PTR response = 0;
     return SendMessageTimeoutW(static_cast<HWND>(window), WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
-                               maximumMilliseconds, &response) != 0;
+                               milliseconds, &response) != 0;
 }
 
 // Exactly one worker, one anonymous pixel buffer and one outstanding request
@@ -258,7 +256,8 @@ void EmulatorCapture::Close() noexcept {
     port = 0;
 }
 
-bool EmulatorCapture::Open(const String& executable, const String& serial, String& problem, bool accelerate) {
+bool EmulatorCapture::Open(const String& executable, const String& serial, String& problem, bool accelerate,
+                           const LocalDeviceIdentity* verified) {
     Close();
     problem.Clear();
     const String prefix("127.0.0.1:");
@@ -270,6 +269,10 @@ bool EmulatorCapture::Open(const String& executable, const String& serial, Strin
     }
     port = static_cast<uint16_t>(number);
     owner = LoopbackListenerPid(port);
+    if (verified && (verified->ProcessId() != owner || !verified->Verify(problem))) {
+        problem = "The selected emulator changed before capture.";
+        return false;
+    }
     if (owner) {
         process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, owner);
     }
@@ -455,30 +458,77 @@ bool EmulatorCapture::Draw(String& problem) {
         problem = "Emulator window unavailable or ambiguous.";
         return false;
     }
-    if (!FrameWait::WaitForResponse(handle)) {
-        problem = "Emulator did not respond to WM_NULL or the window closed.";
-        return false;
+    const DWORD bytes = static_cast<DWORD>(width * height * 4);
+    // While the guest UI thread is busy, a new compositor frame can
+    // still arrive. Recheck after short probes without extending the
+    // original 2.5 s bound or accepting an old bitmap.
+    const uint64_t until = GetTickCount64() + FrameWait::maximumMilliseconds;
+    bool responsive = false;
+    bool waitedForCompositor = false;
+    for (;;) {
+        if (!StillSelected()) {
+            problem = "The selected emulator is no longer available.";
+            return false;
+        }
+        if (graphics) {
+            const GraphicsResult result = graphics->Read(pixels);
+            // When WGC is ready, give the next refresh a short chance to arrive.
+            // Never wait on unsupported backends or replay a previous surface.
+            if (responsive && !waitedForCompositor && result == GraphicsResult::Pending &&
+                GetTickCount64() + 3 < until) {
+                waitedForCompositor = true;
+                HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                       TIMER_MODIFY_STATE | SYNCHRONIZE);
+                if (timer) {
+                    LARGE_INTEGER due = {};
+                    due.QuadPart = -20000;
+                    if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                        WaitForSingleObject(timer, 3);
+                    }
+                    CloseHandle(timer);
+                    continue;
+                }
+            }
+            if (result == GraphicsResult::Rejected) {
+                problem = "The emulator graphics surface changed or became unavailable.";
+                return false;
+            }
+            if (result == GraphicsResult::Frame) {
+                usedGraphics = true;
+                if (!SameClient()) {
+                    problem = "Emulator window changed while reading graphics frame.";
+                    return false;
+                }
+                return true;
+            }
+        }
+        if (responsive) {
+            break;
+        }
+        const uint64_t now = GetTickCount64();
+        if (now >= until) {
+            problem = "Emulator did not respond to WM_NULL or the window closed.";
+            return false;
+        }
+        const uint32_t remaining = static_cast<uint32_t>(until - now);
+        const uint32_t slice = graphics && remaining > 8 ? 8 : remaining;
+        SetLastError(ERROR_SUCCESS);
+        responsive = FrameWait::WaitForResponse(handle, slice);
+        const DWORD error = GetLastError();
+        if (!responsive && !error && graphics) {
+            // Some Windows versions report a zero error on failure. Avoid
+            // a tight retry loop, but keep the outer job deadline intact.
+            Sleep(1);
+        }
+        if (!responsive && (!graphics || (error != ERROR_TIMEOUT && error != ERROR_SUCCESS))) {
+            problem = "Emulator did not respond to WM_NULL or the window closed.";
+            return false;
+        }
     }
     // The target can change while the emulator is servicing the probe.
     if (!StillSelected()) {
         problem = "Emulator window changed during the responsiveness check.";
         return false;
-    }
-    const DWORD bytes = static_cast<DWORD>(width * height * 4);
-    if (graphics) {
-        const GraphicsResult result = graphics->Read(pixels);
-        if (result == GraphicsResult::Rejected) {
-            problem = "The emulator graphics surface changed or became unavailable.";
-            return false;
-        }
-        if (result == GraphicsResult::Frame) {
-            usedGraphics = true;
-            if (!SameClient()) {
-                problem = "Emulator window changed while reading graphics frame.";
-                return false;
-            }
-            return true;
-        }
     }
     memset(pixels, 0, bytes);
     if (!PrintWindow(handle, static_cast<HDC>(memory), PW_CLIENTONLY | 2U) || !GdiFlush()) {

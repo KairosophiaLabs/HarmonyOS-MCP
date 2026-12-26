@@ -2,6 +2,7 @@
 
 #include "Adapters/EmulatorClient.h"
 #include "App/Configuration.h"
+#include "App/SessionResources.h"
 #include "Core/Path.h"
 #include "Core/FileSystem.h"
 #include "Core/WideString.h"
@@ -324,6 +325,9 @@ public:
         JsonValue emulatorList = JsonValue::NewArray();
         for (size_t i = 0; i < instances.Count(); ++i) {
             const EmulatorInstance& instance = instances[i];
+            if (!context.configuration->AllowsEmulator(instance.name)) {
+                continue;
+            }
             JsonValue item = JsonValue::NewObject();
             item.SetText(String("name"), instance.name);
             if (!instance.deviceType.IsEmpty()) {
@@ -388,6 +392,9 @@ public:
             return ToolResult::Failure(problem);
         }
         const String name = arguments.GetText(String("name"));
+        if (!configuration.AllowsEmulator(name)) {
+            return ToolResult::Failure("The instance is outside allowedEmulators.");
+        }
         const String deviceType = arguments.GetText(String("deviceType"));
         const String osVersion = arguments.GetText(String("osVersion"));
         const String screenProfile = arguments.GetText(String("screenProfile"));
@@ -424,9 +431,14 @@ public:
         if (instance.Lock(0, context.cancellation) != LockOutcome::Locked) {
             return ToolResult::Failure("Cannot reserve the emulator. Check running jobs.");
         }
+        SessionClaim creator(configuration.session);
+        if (!creator.Begin(String("instance ") + name.ToLower(), "createdEmulator", name)) {
+            return ToolResult::Failure("Cannot reserve this emulator for the session.");
+        }
         if (!root.Verify(configuration, problem) || !client.Create(request, problem)) {
             return ToolResult::Failure(problem);
         }
+        creator.Commit();
         JsonValue data = JsonValue::NewObject();
         data.SetText(String("name"), name);
         data.SetText(String("deviceType"), deviceType);
@@ -464,8 +476,14 @@ public:
         if (instance.Lock(0, context.cancellation) != LockOutcome::Locked) {
             return ToolResult::Failure("Cannot reserve the emulator. Check running jobs.");
         }
+        if (!context.configuration->AllowsEmulator(name)) {
+            return ToolResult::Failure("The instance is outside allowedEmulators.");
+        }
         if (!client.Delete(name, problem)) {
             return ToolResult::Failure(problem);
+        }
+        if (context.configuration->session) {
+            context.configuration->session->Forget(String("instance ") + name.ToLower());
         }
         JsonValue data = JsonValue::NewObject();
         data.SetText(String("name"), name);

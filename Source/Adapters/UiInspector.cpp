@@ -696,7 +696,8 @@ bool UiInspector::ReadWindowsWithin(Array<WindowEntry>& windows, String& problem
         if (deadlineReached && outcome.timedOut && deadline != 0 && deadline - now <= 20000) {
             *deadlineReached = true;
         }
-        problem = outcome.timedOut ? "Timed out reading device windows." : "The window and process query failed.";
+        problem = outcome.reserved ? "The device is reserved by another MCP session." :
+            outcome.timedOut ? "Timed out reading device windows." : "The window and process query failed.";
         return false;
     }
     String before;
@@ -708,6 +709,96 @@ bool UiInspector::ReadWindowsWithin(Array<WindowEntry>& windows, String& problem
     windows = ParseWindowList(before, after, requireComplete, countMatches);
     if (windows.IsEmpty()) {
         problem = requireComplete ? "The device did not return a complete window list." : "The device did not list its windows.";
+        return false;
+    }
+    return true;
+}
+
+bool UiInspector::ReadWindowBatch(Array<WindowRead>& batch, uint32_t queries, uint32_t pauseMs,
+                                  uint64_t deadline, String& problem, bool& deadlineReached) const {
+    batch.Clear();
+    deadlineReached = false;
+    const uint64_t now = GetTickCount64();
+    if (now >= deadline) {
+        deadlineReached = true;
+        return true;
+    }
+    if (!queries || queries > 80 || pauseMs > 50) {
+        problem = "Invalid window sampling batch.";
+        return false;
+    }
+    // Only fixed commands and bounded integers are sent. No user-supplied
+    // app, window name or selector is interpolated in the device command.
+    const String boundary = String("hmcp-") + MakeUniqueName();
+    const String command = String::Format(
+        "i=0; while [ $i -lt %u ]; do echo %s && hidumper -s WindowManagerService -a -a && echo "
+        "&& echo harmonyMcpProcesses && ps -A -o PID,NAME && echo && echo harmonyMcpWindowsDone "
+        "|| exit 1; i=$((i+1)); %s done",
+        queries, boundary.Data(), pauseMs ? String::Format("if [ $i -lt %u ]; then sleep 0.%03u || exit 1; fi;",
+                                                          queries, pauseMs).Data() : "");
+    Array<OutputMark> marks;
+    const HdcOutcome out = client.TimedShell(serial, command, static_cast<uint32_t>(deadline - now), marks);
+    deadlineReached = out.timedOut;
+    if (!out.succeeded && !deadlineReached) {
+        problem = out.problem;
+        return false;
+    }
+    return ParseWindowBatch(out.output, boundary, marks, queries, deadlineReached, batch, problem);
+}
+
+bool ParseWindowBatch(const String& output, const String& boundary, const Array<OutputMark>& marks, uint32_t queries,
+                      bool deadlineReached, Array<WindowRead>& batch, String& problem) {
+    batch.Clear();
+    size_t mark = 0;
+    size_t pos = 0;
+    size_t begin = String::notFound;
+    int64_t tick = 0;
+    while (pos < output.Length()) {
+        const size_t end = output.IndexOf("\n", pos);
+        if (end == String::notFound) {
+            break;
+        }
+        while (mark < marks.Count() && marks[mark].end <= end) {
+            ++mark;
+        }
+        if (mark == marks.Count()) {
+            problem = "Incomplete window sampling timestamps.";
+            return false;
+        }
+        const String line = output.Substring(pos, end - pos).Trim();
+        pos = end + 1;
+        if (line == boundary) {
+            if (begin != String::notFound || batch.Count() >= queries) {
+                problem = "Unexpected window sampling boundary.";
+                return false;
+            }
+            begin = pos;
+            tick = marks[mark].tick;
+        } else if (line == windowEndMarker && begin != String::notFound) {
+            String windows;
+            String processes;
+            if (!SplitWindowOutput(output.Substring(begin, pos - begin), windows, processes)) {
+                problem = "The device returned an incomplete window sample.";
+                return false;
+            }
+            WindowRead read;
+            read.tick = tick;
+            read.queryMs = marks[mark].tick - tick;
+            read.windows = ParseWindowList(windows, processes, true, &read.countMatches);
+            if (read.windows.IsEmpty()) {
+                problem = "The device did not return a complete window list.";
+                return false;
+            }
+            batch.Push(Move(read));
+            begin = String::notFound;
+        } else if (begin == String::notFound && !line.IsEmpty()) {
+            problem = "Unexpected output between window queries.";
+            return false;
+        }
+    }
+    if (!deadlineReached && (batch.Count() != queries || begin != String::notFound ||
+        !output.Substring(pos).Trim().IsEmpty())) {
+        problem = "The device did not complete the window sampling batch.";
         return false;
     }
     return true;

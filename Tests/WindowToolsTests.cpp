@@ -134,6 +134,31 @@ TEST_CASE(WindowListFiltersAndHiddenState) {
     CHECK_INTEGER(MatchingCalls(fake, "hidumper"), previous + 1);
 }
 
+TEST_CASE(WindowWaitRetriesExitingProcessAndResetsStableSamples) {
+    FakeDeveco fake("WindowExitRace");
+    REQUIRE(fake.IsReady());
+    fake.SetHdcRules(R"json([
+        {"match":"list targets","output":"deviceOne\t\tUSB\tConnected\tlocalhost\thdc\n"},
+        {"match":"hidumper","uses":1,"output":"other 0 78 63 1 102 0 110 0 [ 1 2 3 4 ]\nTotal window num: 1\nharmonyMcpProcesses\n78 com.example.other\n"},
+        {"match":"hidumper","uses":1,"output":"demo 0 77 62 1 102 0 110 0 [ 1 2 3 4 ]\nTotal window num: 1\nharmonyMcpProcesses\n78 com.example.other\n"},
+        {"match":"hidumper","output":"other 0 78 63 1 102 0 110 0 [ 1 2 3 4 ]\nTotal window num: 1\nharmonyMcpProcesses\n78 com.example.other\n"}
+    ])json");
+    const ToolResult retry = RunWindowTool("window_wait",
+        R"({"app":"com.example.demo","state":"hidden","stableSamples":2,"timeoutMs":5000})", fake);
+    REQUIRE(!retry.IsError());
+    CHECK(DataOf(retry).GetBoolean("matched"));
+    CHECK_INTEGER(MatchingCalls(fake, "hidumper"), 4);
+    fake.SetHdcRules(R"json([
+        {"match":"list targets","output":"deviceOne\t\tUSB\tConnected\tlocalhost\thdc\n"},
+        {"match":"hidumper","output":"demo 0 77 62 1 102 0 110 0 [ 1 2 3 4 ]\nTotal window num: 1\nharmonyMcpProcesses\n78 com.example.other\n"}
+    ])json");
+    const ToolResult timeout = RunWindowTool("window_wait",
+        R"({"app":"com.example.demo","state":"hidden","timeoutMs":400})", fake);
+    CHECK(!timeout.IsError());
+    CHECK(DataOf(timeout).GetBoolean("timedOut"));
+    CHECK(!DataOf(timeout).GetBoolean("matched", true));
+}
+
 TEST_CASE(WindowWaitRejectsUnreliableAbsence) {
     FakeDeveco fake("WindowWaitRejectsUnreliableAbsence");
     REQUIRE(fake.IsReady());
@@ -394,6 +419,34 @@ TEST_CASE(WindowCancelledCaptureMatchesPublishedManifest) {
     CHECK_INTEGER(index.GetInteger("count", -1), 0);
 }
 
+TEST_CASE(WindowManifestFailureReportsCommittedFrameCount) {
+    FakeDeveco fake("ManifestFailure");
+    REQUIRE(fake.IsReady());
+    Rules(fake);
+    const CaptureWriter writer = [](const String& path, const String& content, uint32_t& error, bool overwrite) {
+        if (FileNameOf(path) == "manifest.json") {
+            error = ERROR_DISK_FULL;
+            return false;
+        }
+        return WriteWholeFile(path, content, error, overwrite);
+    };
+    ToolRegistry registry;
+    REQUIRE(RegisterWindowTools(registry, PointerOwner, writer));
+    JobManager jobs;
+    JsonValue args = JsonValue::NewObject();
+    args.SetText("saveTo", fake.Settings().cacheRoot);
+    args.SetInteger("maxFrames", 1);
+    const JsonValue job = DataOf(RunInSession(registry, "frame_capture", args.Serialize(), fake, &jobs));
+    JobSnapshot snapshot;
+    REQUIRE(jobs.Snapshot(job.GetText("jobId"), snapshot, 5000));
+    REQUIRE(snapshot.state == JobState::Failed);
+    CHECK_INTEGER(snapshot.result.GetInteger("count"), 1);
+    CHECK_TEXT(snapshot.result.GetText("samplingReason").Data(), "sampleLimit");
+    CHECK_TEXT(snapshot.result.GetText("reason").Data(), "manifestFailed");
+    CHECK(!snapshot.result.GetBoolean("manifestPublished", true));
+    CHECK(!snapshot.result.Find("manifest"));
+}
+
 TEST_CASE(WindowCancellationDuringManifestCommitKeepsPublishedState) {
     FakeDeveco fake("WindowCancellationDuringManifestCommit");
     REQUIRE(fake.IsReady());
@@ -634,6 +687,45 @@ TEST_CASE(WindowWaitRejectsListenerChangedDuringQuery) {
     CHECK(!stable.IsError());
     CHECK(DataOf(stable).GetBoolean("matched"));
     CHECK_INTEGER(MatchingCalls(fake, "hidumper"), 2);
+}
+
+TEST_CASE(WindowCaptureRejectsReplacementBeforeFirstFrame) {
+    FakeDeveco fake("ReplacedBeforeFrame");
+    REQUIRE(fake.IsReady());
+    fake.SetHdcRules(R"json([{"match":"list targets","output":"127.0.0.1:15541\tTCP\tConnected\n"}])json");
+    static String exe, root;
+    static int calls;
+    Configuration& settings = fake.Settings();
+    settings.allowedEmulators.Push("Mine");
+    exe = settings.EmulatorPath();
+    root = settings.emulatorInstancePath;
+    calls = 0;
+    settings.deviceOwner = [](uint16_t port) {
+        PortOwner owner;
+        owner.found = port == 15541;
+        owner.executable = exe;
+        owner.created = 42;
+        owner.processId = ++calls <= 2 ? 100 : 101;
+        owner.arguments.Push(exe);
+        owner.arguments.Push("-start");
+        owner.arguments.Push("Mine");
+        owner.arguments.Push("-instancePath");
+        owner.arguments.Push(root);
+        return owner;
+    };
+    ToolRegistry registry;
+    REQUIRE(RegisterWindowTools(registry, settings.deviceOwner));
+    JobManager jobs;
+    JsonValue args = JsonValue::NewObject();
+    args.SetText("device", "127.0.0.1:15541");
+    args.SetText("source", "emulator");
+    args.SetText("saveTo", settings.cacheRoot);
+    const JsonValue job = DataOf(RunInSession(registry, "frame_capture", args.Serialize(), fake, &jobs));
+    JobSnapshot snapshot;
+    REQUIRE(jobs.Snapshot(job.GetText("jobId"), snapshot, 5000));
+    CHECK(snapshot.state == JobState::Failed);
+    CHECK(snapshot.result.GetText("problem").Contains("listener changed"));
+    CHECK(!snapshot.result.Find("folder"));
 }
 
 TEST_CASE(WindowMousePreservesRightButtonAcrossUnknownListener) {

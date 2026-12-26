@@ -2,6 +2,7 @@
 
 #include "Adapters/HdcClient.h"
 #include "App/Configuration.h"
+#include "App/SessionResources.h"
 #include "Core/FileSystem.h"
 #include "Core/Path.h"
 #include "Tools/ToolSupport.h"
@@ -169,6 +170,41 @@ public:
     }
 };
 
+enum class RuleState { Present, Absent, Unknown };
+
+// HDC removes an ordered endpoint pair. Never infer absence from a truncated,
+// malformed or foreign response. The original operation may have been cancelled.
+RuleState ReadForwardState(const HdcClient& client, const String& serial, const String& first,
+                           const String& second, bool reverse) {
+    Array<String> query;
+    query.Push("fport");
+    query.Push("ls");
+    const HdcOutcome check = client.ForCleanup().RunOn(serial, query, 2500);
+    if (!check.succeeded || check.output.Trim().IsEmpty()) {
+        return RuleState::Unknown;
+    }
+    if (check.output.Trim() == "[Empty]") {
+        return RuleState::Absent;
+    }
+    bool seen = false;
+    for (const String& line : check.output.SplitLines()) {
+        if (line.Trim().IsEmpty()) {
+            continue;
+        }
+        const Array<String> fields = SplitWords(line);
+        if (fields.Count() != 4 || (fields[3] != "[Forward]" && fields[3] != "[Reverse]")) {
+            return RuleState::Unknown;
+        }
+        if (fields[1] == first && fields[2] == second) {
+            if (seen || fields[0] != serial || (fields[3] == "[Reverse]") != reverse) {
+                return RuleState::Unknown;
+            }
+            seen = true;
+        }
+    }
+    return seen ? RuleState::Present : RuleState::Absent;
+}
+
 class DeviceForwardTool : public Tool {
 public:
     ToolDescription Describe() const override {
@@ -248,6 +284,15 @@ public:
         }
         const String firstNode = reverse ? deviceNode : hostNode;
         const String secondNode = reverse ? hostNode : deviceNode;
+        // Both directions use the same HDC removal command. Lock the actual
+        // ordered pair, including across clients using different cache paths.
+        const String pair = String("forward ") + firstNode + " " + secondNode;
+        SystemLock pairLock(String("HarmonyMcp-") + pair);
+        SessionClaim rule(context.configuration->session);
+        if (pairLock.Lock(0, context.cancellation) != LockOutcome::Locked ||
+            !rule.Begin(pair, "portRule", serial + " " + direction + " " + hostNode + " " + deviceNode)) {
+            return ToolResult::Failure("Cannot reserve this port rule. Check other sessions.");
+        }
         Array<String> hdcArguments;
         if (addAction) {
             hdcArguments.Push(reverse ? String("rport") : String("fport"));
@@ -260,17 +305,47 @@ public:
             hdcArguments.Push(secondNode);
         }
         const HdcOutcome outcome = client.RunOn(serial, hdcArguments, forwardTimeoutMilliseconds);
-        if (!outcome.succeeded) {
-            return ToolResult::Failure(outcome.problem);
-        }
-        if (addAction && !outcome.output.Contains(String("result:OK"))) {
-            return ToolResult::Failure(String("hdc did not confirm the rule: ") + outcome.output.Trim());
+        const bool acknowledged = outcome.succeeded && outcome.output.Contains("result:OK");
+        if (!addAction || !acknowledged) {
+            if (!outcome.started) {
+                return ToolResult::Failure(outcome.problem);
+            }
+            const RuleState state = ReadForwardState(client, serial, firstNode, secondNode, reverse);
+            // Even an empty list cannot exclude a late add after a transport timeout.
+            // Keep the lease until an explicit removal is verified or the session ends.
+            if (state != RuleState::Absent || (addAction && !outcome.succeeded &&
+                !outcome.problem.StartsWith("hdc: "))) {
+                rule.Commit();
+                ToolResult failed = ToolResult::Failure(outcome.problem.IsEmpty() ?
+                    "HDC did not confirm the forwarding change. Check device_forward list before retrying." : outcome.problem);
+                JsonValue status = JsonValue::NewObject();
+                status.SetText("reason", state == RuleState::Present ? "ruleStillPresent" : "ruleStateUnknown");
+                status.SetBoolean("reservationRetained", context.configuration->session != nullptr);
+                if (state == RuleState::Present) {
+                    status.SetBoolean("active", true);
+                }
+                failed.SetData(status);
+                return failed;
+            }
+            if (addAction) {
+                return ToolResult::Failure(outcome.problem.IsEmpty() ? "HDC did not establish the rule." : outcome.problem);
+            }
+            if (context.configuration->session) {
+                context.configuration->session->Forget(pair);
+            }
+            rule.Commit();
+            if (!outcome.succeeded) {
+                return ToolResult::Failure(outcome.problem);
+            }
         }
         JsonValue data = JsonValue::NewObject();
         data.SetText(String("device"), serial);
         data.SetText(String("direction"), direction);
         data.SetText(String("from"), firstNode);
         data.SetText(String("to"), secondNode);
+        if (addAction) {
+            rule.Commit();
+        }
         data.SetBoolean(String("active"), addAction);
         return ToolResult::SuccessWithData(data);
     }

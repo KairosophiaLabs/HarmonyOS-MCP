@@ -29,6 +29,8 @@ public:
     }
     int64_t ProcessId() const noexcept { return pid; }
 private:
+    friend bool IsDeviceOfEmulator(PortOwnerFunction, const String&, const String&, const String&, const String&,
+                                   int64_t*, LocalDeviceIdentity*);
     PortOwnerFunction findOwner = nullptr;
     uint16_t port = 0;
     int64_t pid = 0;
@@ -37,7 +39,9 @@ private:
 };
 // Unique owner of 127.0.0.1:port (including wildcard listeners), or 0 on ambiguity/failure.
 uint32_t LoopbackListenerPid(uint16_t port);
+bool LoopbackPortUnused(uint16_t port);
 bool IsDeviceOfEmulator(PortOwnerFunction findOwner, const String& serial, const String& emulatorName,
-                        const String& executable = String(), const String& instanceRoot = String(), int64_t* observedPid = nullptr);
+                        const String& executable = String(), const String& instanceRoot = String(), int64_t* observedPid = nullptr,
+                        LocalDeviceIdentity* verified = nullptr);
 
 }  // namespace HarmonyMcp

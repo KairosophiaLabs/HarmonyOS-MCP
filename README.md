@@ -1,14 +1,14 @@
 # HarmonyOS-MCP
 
-[中文说明](README.zh-CN.md) · [v0.2.2 release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
+[中文说明](README.zh-CN.md) · [v0.2.3 release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
+
+HarmonyOS-MCP is a local server for developing and testing **HarmonyOS 7.0 PC (2in1)** apps. On Windows x64 it connects an AI assistant to DevEco Studio for builds, deployment, multi-window automation, frame capture, logs and tests.
 
 [![Kairos window and mouse automation on a HarmonyOS emulator](Docs/Demo/kairos-demo.gif)](Docs/Demo/kairos-demo.mp4)
 
 [Watch the 35-second 4K video](Docs/Demo/kairos-demo.mp4) · [Demo guide and capture details](Docs/Demo/README.md)
 
 Follow eight MCP tools as they find the Kairos window, click the Stats tab, switch to a 14-day chart, drag the window and replay the recorded frames. The chart beside the drag shows the coordinates returned by `window_trace`.
-
-A local MCP server that lets an AI assistant develop and test HarmonyOS NEXT apps on Windows: create and build projects, run emulators, install and operate apps, read logs, run tests, search the official documents and check translations.
 
 It is one native program without further dependencies. It speaks the Model Context Protocol over stdin and stdout and uses the tools of an installed DevEco Studio.
 
@@ -985,10 +985,28 @@ If you omit `projectRoots`, the server uses `HARMONY_MCP_PROJECT_ROOTS`. If that
 | `emulatorInstancePath` | `HARMONY_MCP_INSTANCE_PATH` | Directory of the emulators. Default: the setting of DevEco Studio. |
 | `allowSystemDrive` | | `true` allows files, caches, images and emulators on the Windows drive. Default `false`. |
 | `allowDeviceShell` | | `true` turns the tool `device_shell` on. Default `false`. |
+| `reservedDevice` | | Optional. Reserve an exact `device_list` serial until the server exits. |
+| `allowedEmulators` | | Optional. Allow only verified local emulators from an array of 1–32 exact instance names. |
+
+### Running multiple clients
+
+Start one stdio process per client. Give each client separate `projectRoots`, `cacheRoot`, `emulatorInstancePath` and output directories. An existing `emulatorImageRoot` can be shared. These optional settings show how to pin a test target. Substitute your actual serial and instance name.
+
+```json
+{"reservedDevice":"127.0.0.1:15555","allowedEmulators":["TestPC"]}
+```
+
+`reservedDevice` is the default target and rejects other serials. Contention at startup returns exit code 2. Use a port from 10000 through 16555 to start a local emulator. `allowedEmulators` checks the local listener, the DevEco emulator executable and the configured instance directory. Without these options, choose an explicit device if several are connected.
+
+Capture and drag can run together in one session. Other servers cannot take over the device during sampling, while a button is held or while the starting session owns the device. Call `job_status` with `action="list"` for this process’s `sessionId`, jobs and recorded `resources`. Exiting releases reservations and leaves emulators, forwarding rules and user files intact. Remove unneeded forwards explicitly before disconnecting. Isolation covers cooperating current servers in the same Windows login session. Older servers, direct HDC calls and clients sharing one server process are outside that scope.
+
+Job IDs are local to one server process. Key cached jobs by both `sessionId` and `jobId`. Send get and cancel to the original server. The `list` action of `job_status` reconciles started devices. A stale startup reservation is released only after confirming the original instance has stopped and the port is unused. Starts without a pinned listener have a 30-second grace period. Explicit reservations last until process exit.
+
+If `device_forward` returns `ruleStillPresent` or `ruleStateUnknown`, list the rules from the original session and verify device, direction and endpoints before deciding whether to remove one. No uncertain rule is automatically deleted.
 
 ## Tools
 
-The 0.2.2 source tree provides 47 tools. Use `tools/list` to check which tools your running server exposes.
+The 0.2.3 source tree provides 47 tools. Use `tools/list` to check which tools your running server exposes.
 
 | Area | Tools |
 |---|---|
@@ -1051,6 +1069,20 @@ With `source="emulator"`, each job reuses its own isolated worker and bitmap buf
 
 For a concurrent drag, try `durationMs=2400`, `intervalMs=16` and `waitSeconds=0`. Start the drag in the same session and poll `job_status`. The interval is the minimum requested spacing. Estimate the job's average sampling rate including writes with `1000 × count / elapsedMs`. Static snapshots can be identical, so this rate can differ from the app's actual refresh rate.
 
+For language screenshots, `originalLanguage` and `languageRestored` refer to the original locale when one is available. On a new emulator, `device_info.language` may initially differ from `device_info.locale`. Changing languages can bring the two system parameters into agreement. Check the original locale before running the tool.
+
+On a fresh PC emulator, a system prompt asking to add an app to the home screen can obscure the app even while it has focus. Inspect `ui_tree` without an app filter, handle the prompt in the emulator and rerun the affected check.
+
+### Sampling diagnostics
+
+Loopback traces with `durationMs >= 600` and `intervalMs <= 50` use batched window queries. `timestampSource=hostPipeArrival` measures host receipt of each start marker. `queryBatches` counts batches. Coalesced arrivals never create interpolated samples. Single queries use `hostQueryStart`. Both timestamps include host scheduling effects.
+
+Inspect `statistics` for `averageRate` (completed samples per elapsed second), `actualIntervalMs`, `p50IntervalMs`, `p95IntervalMs`, `p99IntervalMs` and `maxIntervalMs`. Intervals measure adjacent sample starts and are omitted with fewer than two samples. The frame manifest also reports capture, write, hash and writer wait times. Asynchronous stages can overlap. `backendStats` counts frames by backend. When `hashesComplete=true`, `uniqueFrames`, `duplicateFrames` and `effectiveRate` use SHA-256 of each entire file, including nonconsecutive repeats. Distinct files may still look identical.
+
+For batched queries, `queryMs` measures the gap between host receipts of both markers and may be zero for a coalesced read. `longIntervals` counts adjacent gaps exceeding both 100 ms and twice the requested interval. Avoid inferring motion across these gaps. `writerCapacity` and its compatibility alias `queueDepth` specify asynchronous capacity (1 for BMP and 0 for device JPEG), independent of live occupancy. If `manifestPublished=false` and `reason=manifestFailed`, preserve the committed files and check the output directory. `samplingReason` reports the stop condition before manifest publication.
+
+Candidate validation covers discovery of 47 tools and 46 positive functional checks. For `emulator_image_install` only rejection without confirmation was checked. Tests used an existing image and skipped installation. The eight-hour stability run is deferred. Earlier candidate runs under load recorded window sampling gaps of 987 ms and capture gaps of 648 ms. Fixed sampling rates and hard real-time timing are not guaranteed.
+
 ## Example
 
 `Examples\HelloHarmony` is a small app with tests and three languages. Copy it into one of your project directories and ask the assistant, for example:
@@ -1103,5 +1135,9 @@ The program is `build\release\harmonyos-mcp.exe`, the package is in `build\relea
 Copyright (c) 2026 KyleCyaN and xinhe2007
 
 HarmonyOS-MCP is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
+
+Bundled examples are distributed with this project under GPL-3.0-only. Their development dependencies `@ohos/hypium` 1.0.21 and `@ohos/hamock` 1.0.0 declare Apache-2.0. ohpm retrieves them separately. Neither implementation is bundled. Users supply DevEco Studio, the HarmonyOS SDK, HDC, system images and Windows components under their respective terms. The x64 program statically links the MSVC runtime.
+
+The copyright holders authorized the GPL-3.0-only reissue of historical snapshots. Earlier downloads may retain the original MIT text. Existing grants remain unaffected.
 
 This is an independent community project. It is not affiliated with or endorsed by Huawei. HarmonyOS and DevEco Studio are trademarks of Huawei.

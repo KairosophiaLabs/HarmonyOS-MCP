@@ -23,6 +23,8 @@ public:
     String CurrentDirectory() const override;
 };
 
+class SessionResources;
+
 struct Configuration {
     String devecoHome;                  // empty when DevEco Studio was not found
     String devecoHomeSource;            // "config", "environment", "registry" or empty
@@ -31,6 +33,11 @@ struct Configuration {
     String emulatorInstancePath;        // empty: default of the emulator
     String cacheRoot;                   // empty: not set
     bool allowSystemDrive = false;
+    SessionResources* session = nullptr; // Borrowed from the application until all workers have joined.
+    Array<String> allowedEmulators;
+    bool AllowsEmulator(const String& name) const;
+    bool AllowsTarget(const String& serial, LocalDeviceIdentity* verified = nullptr) const;
+    String reservedDevice;  // Optional serial to reserve for the stdio process lifetime.
     bool allowDeviceShell = false;
     PortOwnerFunction deviceOwner = FindPortOwner; // Runtime dependency, never read from configuration files.
 

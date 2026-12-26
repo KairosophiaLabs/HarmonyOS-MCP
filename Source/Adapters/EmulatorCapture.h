@@ -6,10 +6,12 @@
 namespace HarmonyMcp {
 
 // A short last wait uses the entire sampling budget. A capped per-frame wait does not.
+class LocalDeviceIdentity;
+
 struct FrameWait {
     static constexpr uint32_t maximumMilliseconds = 2500;
     // Used only in the disposable child. The parent enforces the shorter job deadline.
-    static bool WaitForResponse(void* window);
+    static bool WaitForResponse(void* window, uint32_t milliseconds = maximumMilliseconds);
 
     explicit FrameWait(uint64_t remaining)
         : milliseconds(remaining < maximumMilliseconds ? static_cast<uint32_t>(remaining) : maximumMilliseconds),
@@ -25,7 +27,8 @@ public:
     EmulatorCapture(const EmulatorCapture&) = delete;
     EmulatorCapture& operator=(const EmulatorCapture&) = delete;
     ~EmulatorCapture();
-    bool Open(const String& executable, const String& serial, String& problem, bool accelerate = false);
+    bool Open(const String& executable, const String& serial, String& problem, bool accelerate = false,
+              const LocalDeviceIdentity* verified = nullptr);
     bool Grab(String& bmp, String& problem, const Event& stop, uint64_t deadline, bool& budgetUsed);
     static int RunWorker(const Array<String>& arguments);
     bool UsedGraphics() const { return usedGraphics; }

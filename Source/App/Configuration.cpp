@@ -1,5 +1,8 @@
 #include "App/Configuration.h"
 
+#include "Adapters/HdcClient.h"
+#include "Adapters/EmulatorClient.h"
+
 #include "Core/FileSystem.h"
 #include "Core/Path.h"
 #include "Core/Process.h"
@@ -43,7 +46,8 @@ bool IsAllowedEntry(const String& name) {
     if (name == "devecoHome" || name == "emulatorImageRoot" || name == "emulatorInstancePath" || name == "cacheRoot") {
         return true;
     }
-    if (name == "projectRoots" || name == "allowSystemDrive" || name == "allowDeviceShell") {
+    if (name == "projectRoots" || name == "allowSystemDrive" || name == "allowDeviceShell" ||
+        name == "reservedDevice" || name == "allowedEmulators") {
         return true;
     }
     return false;
@@ -310,6 +314,30 @@ String SystemEnvironment::CurrentDirectory() const {
         }
         units = written + 1;
     }
+}
+
+bool Configuration::AllowsEmulator(const String& name) const {
+    for (const auto& allowed : allowedEmulators) {
+        if (allowed == name) {
+            return true;
+        }
+    }
+    return allowedEmulators.IsEmpty();
+}
+
+bool Configuration::AllowsTarget(const String& serial, LocalDeviceIdentity* verified) const {
+    if (verified) {
+        *verified = LocalDeviceIdentity();
+    }
+    if (!reservedDevice.IsEmpty() && reservedDevice != serial) {
+        return false;
+    }
+    for (const auto& allowed : allowedEmulators) {
+        if (IsDeviceOfEmulator(deviceOwner, serial, allowed, EmulatorPath(), emulatorInstancePath, nullptr, verified)) {
+            return true;
+        }
+    }
+    return allowedEmulators.IsEmpty();
 }
 
 String Configuration::SdkPath() const {
@@ -671,6 +699,27 @@ bool LoadConfiguration(const String& configurationFile, const ConfigurationEnvir
         }
         if (!ReadBooleanEntry(root, "allowSystemDrive", configuration.allowSystemDrive, problem)) {
             return false;
+        }
+        if (const JsonValue* names = root.Find("allowedEmulators")) {
+            if (!names->IsArray() || !names->Count() || names->Count() > 32) {
+                problem = "allowedEmulators must contain 1 to 32 emulator names.";
+                return false;
+            }
+            for (size_t i = 0; i < names->Count(); ++i) {
+                const JsonValue& item = names->ItemAt(i);
+                if (!item.IsText() || !IsValidEmulatorName(item.AsText())) {
+                    problem = "Invalid emulator name in allowedEmulators.";
+                    return false;
+                }
+                configuration.allowedEmulators.Push(item.AsText());
+            }
+        }
+        if (root.Find("reservedDevice")) {
+            if (!ReadTextEntry(root, "reservedDevice", configuration.reservedDevice, problem) ||
+                !IsValidSerial(configuration.reservedDevice)) {
+                problem = "reservedDevice must be a device serial.";
+                return false;
+            }
         }
         if (!ReadBooleanEntry(root, "allowDeviceShell", configuration.allowDeviceShell, problem)) {
             return false;

@@ -1,7 +1,10 @@
 #include "App/Application.h"
 #include "Adapters/EmulatorCapture.h"
+#include "Adapters/HdcClient.h"
+#include "Core/SystemLock.h"
 
 #include "App/Configuration.h"
+#include "App/SessionResources.h"
 #include "Core/WideString.h"
 
 #include <stdio.h>
@@ -46,5 +49,15 @@ int wmain(int argumentCount, wchar_t** argumentValues) {
         fprintf(stderr, "%s\n", configurationProblem.Data());
         return 2;
     }
+    SessionResources session;
+    configuration.session = &session;
+    SessionClaim reservation(&session);
+    if (!configuration.reservedDevice.IsEmpty() &&
+        (!IsValidSerial(configuration.reservedDevice) ||
+         !reservation.Begin(configuration.reservedDevice, "reservation", configuration.reservedDevice))) {
+        fprintf(stderr, "Cannot reserve the configured device. Check its serial and other MCP sessions.\n");
+        return 2;
+    }
+    reservation.Commit();
     return RunApplication(configuration, GetStdHandle(STD_INPUT_HANDLE), GetStdHandle(STD_OUTPUT_HANDLE));
 }

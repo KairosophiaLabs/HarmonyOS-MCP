@@ -1,5 +1,6 @@
 #include "TestFramework.h"
 
+#include "App/SessionResources.h"
 #include "FakeDeveco.h"
 #include "ToolTestSupport.h"
 #include "Tools/EmulatorRunTools.h"
@@ -105,6 +106,34 @@ String SimulationLine(FakeDeveco& fake, const char* argumentsText) {
 }
 
 }  // namespace
+
+TEST_CASE(EmulatorRefreshReleasesOnlyConfirmedStoppedDevice) {
+    FakeDeveco fake("EmulatorRefresh");
+    REQUIRE(fake.IsReady());
+    const String serial("127.0.0.1:12000");
+    SessionResources session;
+    SessionClaim running(&session);
+    REQUIRE(running.Begin(serial, "startedDevice", "Computer 127.0.0.1:12000"));
+    running.Commit();
+    LocalDeviceIdentity identity;
+    String problem;
+    bootConfiguration = &fake.Settings();
+    currentOwnerPid = 10;
+    REQUIRE(identity.Capture(serial, problem, ChangedOwner));
+    session.TrackStart(serial, "Computer", identity);
+    JsonValue rules = JsonValue::NewArray();
+    AddRule(rules, "-list", runningEmulatorText, 1);
+    AddRule(rules, "-list", stoppedEmulatorText, 0);
+    fake.SetEmulatorRules(rules.Serialize().Data());
+    JsonValue data = JsonValue::NewObject();
+    session.RefreshStarted(fake.Settings(), nullptr);
+    session.Describe(data);
+    CHECK_INTEGER(data.Find("resources")->Count(), 1);
+    session.RefreshStarted(fake.Settings(), nullptr);
+    session.Describe(data);
+    CHECK_INTEGER(data.Find("resources")->Count(), 0);
+    bootConfiguration = nullptr;
+}
 
 TEST_CASE(EmulatorStartTool) {
     FakeDeveco fake("EmulatorStartTool");

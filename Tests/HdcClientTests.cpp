@@ -120,6 +120,62 @@ TEST_CASE(HdcRejectsIncompleteOrConflictingSelection) {
     }
 }
 
+TEST_CASE(HdcSelectDeviceRespectsReservation) {
+    FakeDeveco fake("HdcReserved");
+    REQUIRE(fake.IsReady());
+    fake.SetHdcRules(R"([{"match":"list targets","output":"one\tUSB\tConnected\nother\tUSB\tConnected\n"}])");
+    Configuration settings = fake.Settings();
+    settings.reservedDevice = "other";
+    const HdcClient client(settings, nullptr);
+    String serial;
+    String problem;
+    CHECK(client.SelectDevice("", serial, problem));
+    CHECK_TEXT(serial.Data(), "other");
+    CHECK(!client.SelectDevice("one", serial, problem));
+    CHECK(serial.IsEmpty());
+    CHECK(problem.Contains("reservedDevice"));
+    CHECK(client.Shell("one", "pwd", 200).problem.Contains("reservedDevice"));
+    settings.reservedDevice = "missing";
+    CHECK(!client.SelectDevice("", serial, problem));
+}
+
+TEST_CASE(HdcImplicitSelectionPinsOnlyAllowedInstance) {
+    FakeDeveco fake("PinnedAllowlist");
+    REQUIRE(fake.IsReady());
+    fake.SetHdcRules(R"json([{"match":"list targets","output":"127.0.0.1:15540\tTCP\tConnected\noutside\tUSB\tConnected\n"}])json");
+    Configuration& settings = fake.Settings();
+    settings.allowedEmulators.Push("Mine");
+    static String exe, root;
+    static uint64_t birth;
+    exe = settings.EmulatorPath();
+    root = settings.emulatorInstancePath;
+    birth = 100;
+    settings.deviceOwner = [](uint16_t port) {
+        PortOwner owner;
+        owner.found = port == 15540;
+        owner.executable = exe;
+        owner.processId = 45;
+        owner.created = birth;
+        owner.arguments.Push(exe);
+        owner.arguments.Push("-start");
+        owner.arguments.Push(birth == 100 ? "Mine" : "Other");
+        owner.arguments.Push("-instancePath");
+        owner.arguments.Push(root);
+        return owner;
+    };
+    HdcClient client(settings, nullptr);
+    String serial, problem;
+    LocalDeviceIdentity verified;
+    REQUIRE(client.SelectDevice("", serial, problem, 5000, &verified));
+    CHECK_TEXT(serial.Data(), "127.0.0.1:15540");
+    CHECK(verified.Verify(problem));
+    ++birth;
+    CHECK(!verified.Verify(problem));
+    CHECK(!client.SelectDevice("", serial, problem));
+    CHECK(!problem.Contains("outside"));
+    CHECK(!client.SelectDevice("127.0.0.1:15540", serial, problem));
+}
+
 TEST_CASE(HdcSelectDevice) {
     {
         FakeDeveco fake("HdcSelectNone");

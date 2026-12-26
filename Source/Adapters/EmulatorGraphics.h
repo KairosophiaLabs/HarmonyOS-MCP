@@ -5,7 +5,7 @@
 namespace HarmonyMcp {
 
 // A fresh compositor frame, no update, or an unsafe change to the target.
-enum class GraphicsResult { Frame, Idle, Rejected };
+enum class GraphicsResult { Frame, Idle, Pending, Rejected };
 
 class EmulatorGraphics {
 public:

@@ -5,8 +5,10 @@
 #include "Adapters/UiInspector.h"
 #include "Core/FileSystem.h"
 #include "Core/Path.h"
+#include "Core/Process.h"
 #include "Core/WideString.h"
 #include "Tools/ToolSupport.h"
+#include "Tools/SampleStatistics.h"
 
 #include <windows.h>
 
@@ -83,10 +85,7 @@ String Schema(Kind kind) {
 }
 
 int64_t Now() {
-    LARGE_INTEGER tick = {}, frequency = {};
-    QueryPerformanceCounter(&tick);
-    QueryPerformanceFrequency(&frequency);
-    return (tick.QuadPart / frequency.QuadPart) * 1000 + (tick.QuadPart % frequency.QuadPart) * 1000 / frequency.QuadPart;
+    return SampleClockMs();
 }
 
 bool Matches(const WindowEntry& entry, const JsonValue& args) {
@@ -254,7 +253,9 @@ public:
         if (!pending) {
             return true;
         }
+        const int64_t waitStart = Now();
         WaitForThreadpoolWorkCallbacks(work, FALSE);
+        metadata.SetInteger("writerWaitMs", Now() - waitStart);
         pending = false;
         if (!failure.IsEmpty()) {
             problem = failure;
@@ -267,10 +268,19 @@ public:
     }
 
     bool Active() const { return pending; }
+    SampleStatistics statistics;
 private:
     static void CALLBACK Write(PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) {
         auto& self = *static_cast<PendingFrame*>(context);
-        self.folder.Write(self.configuration, self.metadata.GetText("file"), self.content, self.failure);
+        const int64_t start = Now();
+        if (self.folder.Write(self.configuration, self.metadata.GetText("file"), self.content, self.failure)) {
+            self.metadata.SetInteger("writeMs", Now() - start);
+            const int64_t hashStart = Now();
+            self.statistics.NoteFrame(self.content);
+            self.metadata.SetInteger("hashMs", Now() - hashStart);
+        } else if (self.failure.IsEmpty()) {
+            self.failure = "Cannot write captured frame.";
+        }
     }
 
     const Configuration& configuration;
@@ -320,6 +330,13 @@ public:
     bool Run(const Event& stop, JobProgress& progress, JsonValue& result) override {
         result = JsonValue::NewObject();
         result.SetText("device", serial);
+        DeviceLease lease;
+        if (!lease.Acquire(serial)) {
+            result.SetText("reason", "deviceReserved");
+            result.SetText("operation", names[static_cast<unsigned>(kind)]);
+            result.SetBoolean("retryable", true);
+            return Fail(result, "Cannot reserve this device for sampling. Check other MCP sessions.");
+        }
         const HdcClient client(configuration, &stop, &identity);
         UiInspector inspector(client, serial);
         EmulatorCapture emulator;
@@ -332,7 +349,10 @@ public:
         const int64_t limit = frames ? args.GetInteger("maxFrames", 180) : 500;
         if (frames) {
             const bool accelerate = duration >= 1000 && period <= 33 && limit >= 8;
-            if (local && !emulator.Open(configuration.EmulatorPath(), serial, problem, accelerate)) {
+            // The queued job must still own the same listener after acquiring its lease.
+            if (local && (!identity.Verify(problem) ||
+                          !emulator.Open(configuration.EmulatorPath(), serial, problem, accelerate, &identity) ||
+                          !identity.Verify(problem))) {
                 return Fail(result, problem);
             }
             if (!folder.Create(configuration, args.GetText("saveTo"), problem)) {
@@ -355,6 +375,13 @@ public:
         PendingFrame pending(configuration, folder);
         SampleTimer timer(local);
         progress.Report(String("sampling"));
+        // Batch only high-frequency local traces. Keep short waits and
+        // single-window assertions on the single-query path.
+        const bool batch = !frames && serial.StartsWith("127.0.0.1:") && period <= 50 && duration >= 600;
+        // Leave time for hidumper and ps. Hammering the guest faster than the
+        // requested spacing discards observations and competes with rendering.
+        const uint32_t pauseMs = static_cast<uint32_t>(period > 16 ? period - 15 : 0);
+        int64_t batches = 0;
         while (!stop.IsSignaled() && Now() < start + duration) {
             if (count + (pending.Active() ? 1 : 0) == limit) {
                 reason = String("sampleLimit");
@@ -381,6 +408,63 @@ public:
             }
             if (local && !identity.Verify(problem)) {
                 break;
+            }
+            if (batch) {
+                const int64_t remaining = start + duration - tick;
+                if (count && remaining < 65) {
+                    break;
+                }
+                int64_t requested = (remaining + period - 1) / period;
+                // Reopening HDC between small batches creates visible gaps. Stay
+                // within the parser's bounded query and transport byte budgets.
+                constexpr int64_t batchLimit = 80;
+                if (requested > batchLimit) {
+                    requested = batchLimit;
+                }
+                if (requested > limit - count) {
+                    requested = limit - count;
+                }
+                Array<WindowRead> reads;
+                ++batches;
+                if (!inspector.ReadWindowBatch(reads, static_cast<uint32_t>(requested), pauseMs, queryDeadline,
+                                               problem, budgetUsed)) {
+                    budgetUsed = false;
+                    break;
+                }
+                if (!identity.Verify(problem)) {
+                    budgetUsed = false;
+                    break;
+                }
+                for (const auto& read : reads) {
+                    // Never interpolate or expand coalesced pipe reads into fictitious samples.
+                    if (read.tick < deadline || read.tick >= start + duration || stop.IsSignaled()) {
+                        continue;
+                    }
+                    JsonValue rows;
+                    JsonValue sample = JsonValue::NewObject();
+                    sample.SetInteger("tMs", read.tick - start);
+                    sample.SetInteger("queryMs", read.queryMs);
+                    sample.SetBoolean("windowCountMatches", read.countMatches);
+                    if (!SelectWindows(read.windows, args, rows, windowResultLimit - bytes)) {
+                        reason = "resultLimit";
+                        break;
+                    }
+                    sample.Set("windows", Move(rows));
+                    const int64_t size = static_cast<int64_t>(sample.Serialize().Length());
+                    if (bytes + size > windowResultLimit) {
+                        reason = "resultLimit";
+                        break;
+                    }
+                    bytes += size;
+                    samples.Push(Move(sample));
+                    ++count;
+                    lastTick = read.tick;
+                    deadline = lastTick + period;
+                }
+                if (reason == "resultLimit" || budgetUsed || reads.IsEmpty()) {
+                    break;
+                }
+                continue;
             }
             JsonValue sample = JsonValue::NewObject();
             sample.SetInteger("tMs", tick - start);
@@ -433,9 +517,14 @@ public:
                     }
                     continue;
                 }
+                const int64_t writeStart = Now();
                 if (!folder.Write(configuration, name, image.bytes, problem)) {
                     break;
                 }
+                sample.SetInteger("writeMs", Now() - writeStart);
+                const int64_t hashStart = Now();
+                pending.statistics.NoteFrame(image.bytes);
+                sample.SetInteger("hashMs", Now() - hashStart);
                 bytes += static_cast<int64_t>(image.bytes.Length());
             } else {
                 Array<WindowEntry> windows;
@@ -488,6 +577,9 @@ public:
         } else if (count == 0) {
             problem = reason == "resultLimit" ? "The first sample is too large. Filter by app or windowId." :
                 "No sample was collected. Increase durationMs.";
+            if (reason == "duration") {
+                reason = "failed";
+            }
         } else if (count == limit) {
             reason = "sampleLimit";
         }
@@ -504,14 +596,23 @@ public:
             (count > 0 ? (lastTick - start) / period + 1 : 0);
         result.SetInteger("missedIntervals", scheduled > count ? scheduled - count : 0);
         result.SetText("reason", reason);
+        pending.statistics.Append(result, samples, frames);
+        if (!frames) {
+            result.SetInteger("queryBatches", batches);
+            result.SetText("timestampSource", batch ? "hostPipeArrival" : "hostQueryStart");
+        }
         if (frames) {
             result.SetInteger("bytes", bytes);
             JsonValue index = result;
             index.Set("frames", Move(samples));
             String manifestError;
             if (!folder.Write(configuration, "manifest.json", index.SerializePretty(), manifestError)) {
+                result.SetText("samplingReason", reason);
+                result.SetText("reason", "manifestFailed");
+                result.SetBoolean("manifestPublished", false);
                 return Fail(result, problem.IsEmpty() ? manifestError : problem + " " + manifestError);
             }
+            result.SetBoolean("manifestPublished", true);
             result.SetText("manifest", JoinPath(folder.path, "manifest.json"));
         } else {
             result.Set("samples", Move(samples));
@@ -559,7 +660,13 @@ ToolResult ReadOrWait(Kind kind, const JsonValue& args, const ToolContext& conte
             break;
         }
         if (!read) {
-            return ToolResult::Failure(problem);
+            ToolResult failure = ToolResult::Failure(problem);
+            if (problem == "The device is reserved by another MCP session.") {
+                data.SetText("reason", "deviceReserved");
+                data.SetBoolean("retryable", true);
+                failure.SetData(data);
+            }
+            return failure;
         }
         data.SetBoolean("windowCountMatches", hidden || countMatches);
         if (kind == Kind::List) {
@@ -586,10 +693,13 @@ ToolResult ReadOrWait(Kind kind, const JsonValue& args, const ToolContext& conte
                 found = &w;
             }
         }
-        if (!found && unknownOwner) {
+        // After app_stop the process can disappear before the final
+        // surface. An unresolved owner breaks the streak. A timed wait
+        // can try again, but a single snapshot cannot establish absence.
+        if (!found && unknownOwner && deadline == 0) {
             return ToolResult::Failure("Cannot confirm that the app is hidden. A visible window has no process name.");
         }
-        if ((found == nullptr) != hidden) {
+        if ((found == nullptr) != hidden || unknownOwner) {
             streak = 0;
         } else {
             if (found) {
@@ -625,6 +735,7 @@ ToolResult ReadOrWait(Kind kind, const JsonValue& args, const ToolContext& conte
 // State belongs to one tool registry. Never infer a guest coordinate
 // from the Windows desktop. A bare uinput -u can release at (0,0).
 struct PointerState {
+    DeviceLease hold;
     String serial;
     LocalDeviceIdentity identity;
     int buttons = 0;
@@ -647,7 +758,10 @@ public:
 
     void Finish(const Configuration& configuration, uint64_t deadline);
 
-    void Store(const PointerState& point) {
+    void Store(PointerState point) {
+        if (!point.buttons) {
+            point.hold.Release();
+        }
         MutexLock lock(mutex);
         for (size_t i = 0; i < points.Count(); ++i) {
             if (points[i].serial == point.serial) {
@@ -749,21 +863,36 @@ private:
 };
 
 ToolResult Mouse(PointerBook& book, Kind kind, const JsonValue& args, const ToolContext& context, const String& serial,
-                 PortOwnerFunction lookup) {
+                 PortOwnerFunction lookup, const LocalDeviceIdentity& verified) {
     OwnedPointer<SystemLock> reservation(new SystemLock(DeviceLockName(serial)));
     const LockOutcome locked = reservation->Lock(0, context.cancellation);
     if (locked != LockOutcome::Locked) {
-        return ToolResult::Failure(locked == LockOutcome::Cancelled ? "The operation was cancelled." :
-            "Cannot reserve the device for mouse input. Check running jobs.");
+        if (locked == LockOutcome::Cancelled) {
+            return ToolResult::Failure("The operation was cancelled.");
+        }
+        ToolResult error = ToolResult::Failure("Cannot reserve the device for mouse input. Check running jobs.");
+        JsonValue data = JsonValue::NewObject();
+        data.SetText("reason", "deviceReserved");
+        data.SetText("device", serial);
+        data.SetText("operation", names[static_cast<unsigned>(kind)]);
+        data.SetBoolean("retryable", true);
+        error.SetData(data);
+        return error;
     }
     String problem;
     PointerState point;
     point.serial = serial;
+    if (!point.hold.Acquire(serial)) {
+        return ToolResult::Failure("Cannot reserve mouse input for this session.");
+    }
     PointerState previous = book.Read(serial);
     if (!point.identity.Capture(serial, problem, lookup)) {
         previous.positioned = false;
         book.Store(previous);
         return ToolResult::Failure(problem);
+    }
+    if (verified.ProcessId() && !verified.SameOwner(point.identity)) {
+        return ToolResult::Failure("The allowed emulator changed before mouse input.");
     }
     if (!previous.serial.IsEmpty() && !previous.identity.SameOwner(point.identity)) {
         // Reusing an HDC port does not transfer button state to its new owner.
@@ -771,6 +900,9 @@ ToolResult Mouse(PointerBook& book, Kind kind, const JsonValue& args, const Tool
         previous = PointerState();
         problem.Clear();
     }
+    // Mouse commands have their own identity checks immediately before
+    // and after dispatch. An unknown listener after a press must preserve
+    // its button state without moving the pointer in a cleanup retry.
     const HdcClient client(*context.configuration, context.cancellation);
     const String button = args.GetText("button", "left");
     int code = button == "middle" ? 2 : button == "right" ? 1 : 0;
@@ -936,7 +1068,8 @@ public:
                 return ToolResult::Failure("saveTo must be a directory.");
             }
         }
-        if (!client.SelectDevice(args.GetText("device"), serial, problem, budget)) {
+        LocalDeviceIdentity identity;
+        if (!client.SelectDevice(args.GetText("device"), serial, problem, budget, &identity)) {
             const uint64_t elapsed = GetTickCount64() - started;
             if (timeout > 0 && elapsed >= static_cast<uint64_t>(timeout) &&
                 !(context.cancellation && context.cancellation->IsSignaled())) {
@@ -949,9 +1082,8 @@ public:
             }
             return ToolResult::Failure(problem);
         }
-        LocalDeviceIdentity identity;
         if ((kind == Kind::Capture || kind == Kind::Trace || kind == Kind::Wait || kind == Kind::List) &&
-            !identity.Capture(serial, problem, findOwner)) {
+            !(identity.ProcessId() ? identity.Verify(problem) : identity.Capture(serial, problem, findOwner))) {
             return ToolResult::Failure(problem);
         }
         if (kind == Kind::Capture || kind == Kind::Trace) {
@@ -966,7 +1098,7 @@ public:
         if (kind == Kind::List || kind == Kind::Wait) {
             return ReadOrWait(kind, args, context, serial, started, identity);
         }
-        return Mouse(*pointers, kind, args, context, serial, findOwner);
+        return Mouse(*pointers, kind, args, context, serial, findOwner, identity);
     }
 
 private:

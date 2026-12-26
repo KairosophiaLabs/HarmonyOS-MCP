@@ -3,6 +3,7 @@
 #include "Core/FileSystem.h"
 #include "Core/Path.h"
 #include "Core/Process.h"
+#include "Core/SystemLock.h"
 #include "Core/WideString.h"
 
 #include <process.h>
@@ -294,10 +295,11 @@ HdcClient::HdcClient(const Configuration& usedConfiguration, const Event* cancel
 }
 
 bool HdcClient::SelectBoundDevice(const String& requested, String& serial, String& problem, uint32_t timeout) {
-    if (!SelectDevice(requested, serial, problem, timeout)) {
+    bound = false;
+    if (!SelectDevice(requested, serial, problem, timeout, &identity)) {
         return false;
     }
-    bound = identity.Capture(serial, problem, configuration.deviceOwner);
+    bound = identity.ProcessId() ? identity.Verify(problem) : identity.Capture(serial, problem, configuration.deviceOwner);
     return bound;
 }
 
@@ -314,14 +316,29 @@ HdcOutcome HdcClient::Run(const Array<String>& arguments, uint32_t timeoutMillis
 }
 
 HdcOutcome HdcClient::RunIn(const String& workingDirectory, const Array<String>& arguments, uint32_t timeoutMilliseconds,
-                            const String& exitMarker) const {
+                            const String& exitMarker, Array<OutputMark>* marks) const {
     HdcOutcome outcome;
     if (configuration.devecoHome.IsEmpty() || !FileExists(configuration.HdcPath())) {
         outcome.problem = String("hdc was not found. Run env_doctor for details.");
         return outcome;
     }
+    DeviceLease lease;
+    if (arguments.Count() >= 2 && arguments[0] == "-t") {
+        if (!configuration.reservedDevice.IsEmpty() && configuration.reservedDevice != arguments[1]) {
+            return ProblemOutcome("The target differs from reservedDevice.");
+        }
+        if (!configuration.AllowsTarget(arguments[1])) {
+            return ProblemOutcome("The device is outside allowedEmulators.");
+        }
+        if (!lease.Acquire(arguments[1])) {
+            outcome.reserved = true;
+            outcome.problem = "The device is reserved by another MCP session.";
+            return outcome;
+        }
+    }
     ProcessRequest request;
     request.program = configuration.HdcPath();
+    request.outputMarks = marks;
     request.arguments = arguments;
     request.workingDirectory = workingDirectory;
     request.timeoutMilliseconds = timeoutMilliseconds;
@@ -342,6 +359,13 @@ HdcOutcome HdcClient::RunIn(const String& workingDirectory, const Array<String>&
             outcome.problem = String("hdc could not be started: ") + DescribeSystemError(result.systemError);
             break;
         case ProcessStatus::TimedOut:
+            // A deadline can also close a pipe with a partial last sample.
+            // Distinguish that from actually exhausting the byte budget.
+            if (marks && result.outputTruncated && (result.output.Length() >= request.maximumOutputBytes ||
+                                                    result.errorOutput.Length() >= request.maximumOutputBytes)) {
+                outcome.problem = "The timed window query exceeded the output limit.";
+                break;
+            }
             outcome.timedOut = true;
             if (timeoutMilliseconds % 1000 != 0) {
                 outcome.problem = String::Format("hdc did not answer within %u ms.", static_cast<unsigned int>(timeoutMilliseconds));
@@ -393,6 +417,20 @@ HdcOutcome HdcClient::RunOn(const String& serial, const Array<String>& arguments
         fullArguments.Push(arguments[i]);
     }
     return Run(fullArguments, timeoutMilliseconds);
+}
+
+HdcOutcome HdcClient::TimedShell(const String& serial, const String& command, uint32_t timeoutMilliseconds,
+                                 Array<OutputMark>& marks) const {
+    marks.Clear();
+    if (!IsValidSerial(serial)) {
+        return InvalidSerialOutcome(serial);
+    }
+    Array<String> arguments;
+    arguments.Push("-t");
+    arguments.Push(serial);
+    arguments.Push("shell");
+    arguments.Push(EncodeShellCommand(command));
+    return RunIn(String(), arguments, timeoutMilliseconds, String(), &marks);
 }
 
 HdcOutcome HdcClient::Shell(const String& serial, const String& command, uint32_t timeoutMilliseconds) const {
@@ -602,9 +640,18 @@ bool HdcClient::ListDevices(Array<DeviceEntry>& devices, String& problem, uint32
     return complete;
 }
 
-bool HdcClient::SelectDevice(const String& requested, String& serial, String& problem, uint32_t timeoutMilliseconds) const {
+bool HdcClient::SelectDevice(const String& selection, String& serial, String& problem, uint32_t timeoutMilliseconds,
+                             LocalDeviceIdentity* verified) const {
+    if (verified) {
+        *verified = LocalDeviceIdentity();
+    }
+    const String requested = selection.IsEmpty() ? configuration.reservedDevice : selection;
     serial.Clear();
     problem.Clear();
+    if (!configuration.reservedDevice.IsEmpty() && configuration.reservedDevice != requested) {
+        problem = "The target differs from reservedDevice.";
+        return false;
+    }
     if (!requested.IsEmpty() && !IsValidSerial(requested)) {
         problem = InvalidSerialOutcome(requested).problem;
         return false;
@@ -628,6 +675,10 @@ bool HdcClient::SelectDevice(const String& requested, String& serial, String& pr
                     return false;
                 }
             }
+            if (!configuration.AllowsTarget(requested, verified)) {
+                problem = "The device is outside allowedEmulators.";
+                return false;
+            }
             serial = requested;
             return true;
         }
@@ -636,8 +687,14 @@ bool HdcClient::SelectDevice(const String& requested, String& serial, String& pr
     }
     Array<DeviceEntry> connected;
     for (size_t i = 0; i < devices.Count(); ++i) {
-        if (devices[i].state == String("Connected")) {
-            connected.Push(devices[i]);
+        if (devices[i].state == "Connected" && devices[i].transport != "UART") {
+            LocalDeviceIdentity candidate;
+            if (configuration.AllowsTarget(devices[i].serial, &candidate)) {
+                connected.Push(devices[i]);
+                if (verified) {
+                    *verified = candidate;
+                }
+            }
         }
     }
     if (connected.IsEmpty()) {

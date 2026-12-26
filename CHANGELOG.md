@@ -2,6 +2,16 @@
 
 [中文更新日志](CHANGELOG.zh-CN.md) · [Upgrade instructions](RELEASE_NOTES.md)
 
+## v0.2.3
+
+- Reserve devices across processes, restrict local emulators by name and track session resources. Protect held buttons, sampling jobs, instances and forwarding rules.
+- Retry hidden-window checks within the original timeout if the process exits before its window disappears. A missing owner resets the stable-sample count.
+- Batch high-frequency loopback `window_trace` queries, retain monotonic timestamps and discard unfinished tail samples at the deadline.
+- Recheck for fresh graphics frames when the emulator is busy. Report interval percentiles, duplicate frames, backends and writer wait times.
+- Pin local captures to the allowlisted process, select only eligible connected devices and retain protection for uncertain port forwarding changes.
+- Report failed manifest writes, pace batched queries, give fresh compositor frames a chance to arrive before a synchronous snapshot and report long intervals.
+- Document the historical GPL-3.0-only reissue, example dependencies and validation scope. See release notes for long sampling gaps under load.
+
 ## v0.2.2
 
 - Reuse an isolated worker and bitmap buffers for each local emulator capture job. Overlap sampling with at most one outstanding frame write.

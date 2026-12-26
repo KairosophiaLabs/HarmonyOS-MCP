@@ -178,7 +178,7 @@ public:
             frame = next;
         }
         if (!frame) {
-            return GraphicsResult::Idle;
+            return GraphicsResult::Pending;
         }
         const GraphicsResult result = CopyFrame(frame.Get(), pixels);
         CloseObject(frame);

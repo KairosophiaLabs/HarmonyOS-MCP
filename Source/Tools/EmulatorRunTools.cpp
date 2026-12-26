@@ -3,6 +3,7 @@
 #include "Adapters/EmulatorClient.h"
 #include "Adapters/HdcClient.h"
 #include "App/Configuration.h"
+#include "App/SessionResources.h"
 #include "Tools/ToolSupport.h"
 
 #include <winsock2.h>
@@ -123,9 +124,19 @@ public:
             result.SetText("problem", "The requested hdc port is already in use.");
             return false;
         }
+        SessionClaim running(configuration.session);
+        if (configuration.reservedDevice.IsEmpty() && !running.Begin(serial, "startedDevice", request.name + " " + serial)) {
+            result.SetText("problem", "Cannot reserve the emulator port for the session.");
+            return false;
+        }
         if (!EmulatorClient(configuration, &cancellation).Start(request, problem)) {
             result.SetText("problem", problem);
             return false;
+        }
+        // A launch may outlive cancellation of the readiness check.
+        running.Commit();
+        if (configuration.session) {
+            configuration.session->TrackStart(serial, request.name, LocalDeviceIdentity());
         }
         HdcClient client(configuration, &cancellation);
         progress.Report(String("Waiting for the device"));
@@ -174,6 +185,9 @@ private:
                 identity.ProcessId() != pid || !identity.Verify(problem)) {
                 result.SetText("problem", "Cannot verify that the connected device belongs to the requested emulator.");
                 return false;
+            }
+            if (configuration.session) {
+                configuration.session->TrackStart(serial, request.name, identity);
             }
             progress.Report(String("Waiting for the system"));
             const uint32_t timeout = TimeLeft(deadline, 10000);
@@ -442,12 +456,22 @@ public:
             return ToolResult::Failure(String("The configuration is not available."));
         }
         const String name = arguments.GetText(String("name"));
+        if (!context.configuration->AllowsEmulator(name)) {
+            return ToolResult::Failure("The instance is outside allowedEmulators.");
+        }
         EmulatorStartRequest request;
         request.name = name;
         request.coldBoot = arguments.GetBoolean(String("coldBoot"), false);
         request.withoutWindow = arguments.GetBoolean(String("withoutWindow"), false);
         request.hdcPort = arguments.GetInteger(String("hdcPort"), 0);
         String problem;
+        const String& reserved = context.configuration->reservedDevice;
+        if (request.hdcPort == 0 && !reserved.IsEmpty()) {
+            if (!reserved.StartsWith("127.0.0.1:") || !reserved.Substring(10).ParseInteger(request.hdcPort) ||
+                request.hdcPort < 10000 || request.hdcPort > 16555) {
+                return ToolResult::Failure("reservedDevice must use a local emulator port between 10000 and 16555.");
+            }
+        }
         if (request.hdcPort == 0) {
             const HdcClient deviceClient(*context.configuration, context.cancellation);
             Array<DeviceEntry> devices;
@@ -460,6 +484,9 @@ public:
             }
         }
         const String serial = String::Format("127.0.0.1:%d", static_cast<int>(request.hdcPort));
+        if (!reserved.IsEmpty() && reserved != serial) {
+            return ToolResult::Failure("The emulator port differs from reservedDevice.");
+        }
         return StartJob(context, String("Start emulator ") + name,
                         OwnedPointer<JobTask>(new BootTask(*context.configuration, request, serial, findOwner)),
                         arguments.GetInteger(String("waitSeconds"), 40), String(), serial);
@@ -519,9 +546,17 @@ bool FindControlTarget(const ToolContext& context, const String& name, PortOwner
 // Reserve in the same order as BootTask and language screenshots: HDC serial, then instance.
 bool ReserveEmulator(const ToolContext& context, const String& name, PortOwnerFunction findOwner,
                      Array<OwnedPointer<SystemLock>>& locks, EmulatorControlTarget& target, String& problem, uint64_t deadline) {
+    if (!context.configuration->AllowsEmulator(name)) {
+        problem = "The instance is outside allowedEmulators.";
+        return false;
+    }
     target.findOwner = findOwner;
     if (!FindControlTarget(context, name, findOwner, target, problem, deadline) ||
         !target.identity.Capture(target.serial, problem, findOwner)) {
+        return false;
+    }
+    if (!context.configuration->reservedDevice.IsEmpty() && context.configuration->reservedDevice != target.serial) {
+        problem = "The emulator differs from reservedDevice.";
         return false;
     }
     if (target.identity.ProcessId() != target.pid) {
@@ -582,6 +617,9 @@ public:
         }
         JsonValue data = JsonValue::NewObject();
         data.SetText(String("name"), name);
+        if (context.configuration->session && context.configuration->reservedDevice.IsEmpty()) {
+            context.configuration->session->Forget(target.serial);
+        }
         data.SetBoolean(String("stopped"), true);
         return ToolResult::SuccessWithData(data);
     }

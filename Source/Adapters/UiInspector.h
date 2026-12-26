@@ -76,6 +76,17 @@ Array<WindowEntry> ParseWindowList(const String& windowText, const String& proce
                                   bool* countMatches = nullptr);
 String UiTreeLockName(const String& deviceSerial);                             // SystemLock that is held while a device exports its control tree
 
+struct WindowRead {
+    int64_t tick = 0;
+    int64_t queryMs = 0;
+    bool countMatches = false;
+    Array<WindowEntry> windows;
+};
+
+// On timeout only complete samples before a partial tail are usable.
+bool ParseWindowBatch(const String& output, const String& boundary, const Array<OutputMark>& marks, uint32_t queries,
+                      bool deadlineReached, Array<WindowRead>& batch, String& problem);
+
 class UiInspector {
 public:
     UiInspector(const HdcClient& hdcClient, const String& deviceSerial);       // the client must outlive the inspector
@@ -87,6 +98,8 @@ public:
     bool ReadTreeWithin(const String& bundleName, int64_t windowId, uint32_t turnMilliseconds, Array<UiNode>& nodes,
                         String& problem, bool& busy, uint64_t deadline = 0) const;
     bool ReadWindows(Array<WindowEntry>& windows, String& problem) const;
+    bool ReadWindowBatch(Array<WindowRead>& batch, uint32_t queries, uint32_t pauseMs,
+                         uint64_t deadline, String& problem, bool& deadlineReached) const;
     // An absolute GetTickCount64 deadline. Zero keeps the usual single-query timeout.
     // A hidden-state assertion cannot rely on a partially parsed window list.
     bool ReadWindowsWithin(Array<WindowEntry>& windows, String& problem, uint64_t deadline, bool requireComplete = false,

@@ -1,5 +1,6 @@
 #include "TestFramework.h"
 
+#include "App/SessionResources.h"
 #include "Core/FileSystem.h"
 #include "Core/Path.h"
 #include "FakeDeveco.h"
@@ -331,7 +332,8 @@ TEST_CASE(DeviceForwardAdd) {
 TEST_CASE(DeviceForwardRemove) {
     FakeDeveco fake("DeviceForwardRemove");
     REQUIRE(fake.IsReady());
-    const String rules = MakeRulesWithList(MakeRule("fport rm tcp:18080 tcp:8080", "Remove forward ruler success, ruler:tcp:18080 tcp:8080"));
+    const String rules = MakeRulesWithList(MakeRule("fport rm tcp:18080 tcp:8080", "Remove forward ruler success, ruler:tcp:18080 tcp:8080") +
+        "," + MakeRule("fport ls", "[Empty]"));
     fake.SetHdcRules(rules.Data());
 
     JsonValue arguments = JsonValue::NewObject();
@@ -352,6 +354,39 @@ TEST_CASE(DeviceForwardRemove) {
     const ToolResult failingResult = CallTool(CreateDeviceForwardTool(), failingArguments.Serialize().Data(), &fake.Settings(), nullptr);
     CHECK(failingResult.IsError());
     CHECK(TextOf(failingResult).StartsWith(String("hdc: Remove forward ruler failed")));
+}
+
+TEST_CASE(DeviceForwardKeepsProtectionUntilRemovalVerified) {
+    FakeDeveco fake("ForwardUncertain");
+    REQUIRE(fake.IsReady());
+    SessionResources session;
+    fake.Settings().session = &session;
+    const char* add = R"({"action":"add","hostPort":18932,"devicePort":8091})";
+    const char* remove = R"({"action":"remove","hostPort":18932,"devicePort":8091})";
+    const char* active = "127.0.0.1:5555 tcp:18932 tcp:8091 [Forward]\n";
+    const auto change = [&](const char* action, const char* listing) {
+        fake.SetHdcRules(MakeRulesWithList(MakeRule("fport ls", listing) + "," +
+            MakeRule("fport", "unconfirmed")).Data());
+        return CallTool(CreateDeviceForwardTool(), action, &fake.Settings(), nullptr);
+    };
+    JsonValue info = JsonValue::NewObject();
+    const ToolResult lost = change(add, active);
+    REQUIRE(lost.IsError());
+    CHECK(DataOf(lost).GetBoolean("reservationRetained"));
+    session.Describe(info);
+    CHECK_INTEGER(info.Find("resources")->Count(), 1);
+    const char* listings[] = {active, "unknown", "other tcp:18932 tcp:8091 [Forward]", ""};
+    for (const char* listing : listings) {
+        const ToolResult failed = change(remove, listing);
+        CHECK(failed.IsError());
+        CHECK(DataOf(failed).GetBoolean("reservationRetained"));
+        session.Describe(info);
+        CHECK_INTEGER(info.Find("resources")->Count(), 1);
+    }
+    const ToolResult cleared = change(remove, "[Empty]");
+    CHECK(!cleared.IsError());
+    session.Describe(info);
+    CHECK_INTEGER(info.Find("resources")->Count(), 0);
 }
 
 TEST_CASE(DeviceShellOff) {
